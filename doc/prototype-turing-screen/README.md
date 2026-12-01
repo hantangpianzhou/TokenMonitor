@@ -92,8 +92,11 @@ $PY build_exe.py                  # 打包 → dist/TokenScreen.exe（PyInstalle
 - **为何必须常驻**：这块屏只有串口保持常开时局部帧才被锁存；短命进程推完关串口 → 屏幕复位回待机，下一帧局部数据打在空屏上（实机验证）。
 - **刷新成本**：首次全帧约 12s（含 RESET 重枚举）；之后时钟区每次约 4.6KB（全帧的 1.5%）、约 0.3s、无 RESET 无黑屏；每 10 分钟一次全帧 307200B（约 0.8–2s）用于自愈失步。
 - **时钟 = 每分钟**：由常驻进程自己驱动，**不再依赖扫描周期**（旧版每 5 分钟才刷一次时钟）。
+- **退出即放开 COM3**：正常退出走 `stop()`，按镜像名清掉 PyInstaller 的引导进程 + 脚本子进程（只 kill `Child` 句柄会留下子进程占着串口）；任务管理器强杀 / 崩溃 / 注销时 `Drop` 不执行，由 Windows Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）兜底——本进程一结束，整个推送进程树被内核终止，串口随之释放，不留后台监听。
+- **退出同时熄屏（2026-12-01）**：LCD 显存只靠 USB 供电维持，杀进程 / 关串口都清不掉最后一帧，屏会一直亮着旧画面。停止推送（关开关 / 程序退出）时补发一次 `SCREEN_OFF(108)`：短命 `TokenScreen.exe --off` 一次性进程（开串口→1s→发命令→关串口，几秒自退）。实机验证：退出后屏幕熄灭；切方向 / 翻转的重启路径不发（马上要点亮，无谓闪烁）。
 - **为何要全帧校准**：脏矩形以内存 `last_frame` 为基准，若局部帧丢包或屏幕自复位导致显示与基准失步，数据不变时永远刷不回来；定期全帧覆盖整屏并重建基准，把失步自愈周期压到 10 分钟以内。
 - **feature 门控**：`screen_push` 随 `app` 模块仅在 `ui` feature 编译；TUI 构建不含 17 MB 载荷。
+- **推送方向**：设置 → 通用 →「数显推送」下方「推送方向」横屏/竖屏二选一，落库 `screen.orientation`（key 即 `--orient` 取值），开关打开时改方向会 kill 常驻进程再以新参数重启（RESET + 全帧重建基准，约 12s）；开关关闭时只存偏好，下次打开生效。
 - **重打包流程**：改 Python → `python build_exe.py`（PyInstaller 自带 `--clean`；直接跑，**不要传 `--clean`**——外层 `build_exe.py --clean` 的 `shutil.rmtree` 在沙箱里会被 safe-delete 拦截报 OSError）→ 把 `dist/TokenScreen.exe` 覆盖到 `assets/` → `cargo build --release`。
 - **验证**：`cargo check`、`cargo test --lib`（211 项）、`cargo fmt` 全通过；新 exe 以主程序同款参数 `--partial --interval 15` 实机跑通（全帧建基准 + 跨分钟局部刷新 4614B）。
 
@@ -114,6 +117,22 @@ $PY build_exe.py                  # 打包 → dist/TokenScreen.exe（PyInstalle
 - **即时上屏**：`select_theme_color` 末尾在开关开启时调一次 `screen_push.notify()` 写触发文件（失败只记 stderr）；`data_fingerprint` 也把 `theme` 纳入，形成双保险——即使主程序没喊，最迟 60s 内时钟跳变也会带出新配色。
 - **大面积脏块转全帧**：换主题会让包围盒铺满全屏（实测 75%），而局部路径要一次性写出近 300KB 的 crop、全帧路径才是分块写且唯一做过实机点亮验证的路径 ⇒ `push_diff` 里面积过半即改走 `push_full` 重建基准。实测时钟变化 1.5%、数字变化 2.0%，仍走局部，不会被误升。
 - **效果图**：`theme-preview/theme_compare_2x.png` 四主题对比（真实数据渲染）；单张见 `theme-preview/theme_<key>_2x.png`。
+
+## 方向 × 翻转（2026-12-01）
+
+屏的物理装法有四种，由「方向」与「180° 翻转」两个正交设置组合而成（设置 → 通用，紧跟「数显推送」）：
+
+| 方向 | 翻转 | 实际渲染 | 对应参数 |
+|---|---|---|---|
+| 横屏 | 关 | 480×320 → 转 180° → 320 列重排（上线以来的默认装法） | `--orient landscape` |
+| 横屏 | 开 | 480×320 → 320 列重排（取消那次 180° 校正） | `--orient landscape --flip-180` |
+| 竖屏 | 关 | 320×480 直出 | `--orient portrait` |
+| 竖屏 | 开 | 320×480 再转 180° | `--orient portrait --flip-180` |
+
+- **为什么横屏默认就带一次 180°**：物理面板竖装，横屏画面必须先转 180° 再做 320 列重排，否则上下左右全反（2026-11-19 实机确认）。所以「横屏 + 翻转」= 取消这次校正，二者是异或关系：`rotate(180) 当且仅当 (orient == landscape) != flip`。
+- **旋转可交换**：`rotate_cw(R180(I)) = R180(rotate_cw(I))`，翻转放在 320 列重排之前即可，不需要动重排逻辑。
+- **落库与生效**：`screen.orientation`（`landscape`/`portrait`）+ `screen.flip180`（`true`/`false`）。两者都是**启动参数**，改任一项都会 kill → 以新参数重启常驻进程（一次 RESET + 全帧，约 12s）；开关关闭时只存偏好。
+- **校验方法**：把四种组合各自 `build_physical_frame` 后解码成 320×480 图像，断言「翻转帧 = 原帧的 180° 旋转」（两种方向各一条），且帧长恒为 307200 B。
 
 ## Revision A vs B — 买屏/收货必看（官方 wiki 核对）
 
@@ -185,3 +204,5 @@ $PY build_exe.py                  # 打包 → dist/TokenScreen.exe（PyInstalle
 **绑定版本**：Python 3.13.12 / Pillow 13.0.0 / Windows 字体 msyh.ttc。换机器需重验字体路径。
 
 **失效触发条件**：换屏型号或 revision、换主控（非 CH552T）、屏固件更新、TokenMonitor 改 `usage_records` 表结构。
+
+> AI生成

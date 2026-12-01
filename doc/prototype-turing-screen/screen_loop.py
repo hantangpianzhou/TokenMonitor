@@ -27,7 +27,7 @@ from datetime import datetime, timedelta, timezone
 
 # 同目录模块（打包时由 PyInstaller 一并打入）
 from render_screen import load_from_db, demo_data, render, to_rgb565_le, fmt_wan
-from send_to_screen import Turing35RevA, Orientation, list_ports
+from send_to_screen import Command, Turing35RevA, Orientation, list_ports
 
 try:
     import serial
@@ -141,9 +141,11 @@ def build_physical_frame(data: dict, args, dev: Turing35RevA) -> bytes:
     位图头坐标也正好是这套物理坐标，无需任何换算。
     """
     img = render(data, portrait=(args.orient == "portrait"))
-    # 实机方向校正：物理面板竖装，横屏画面需先转 180° 再做 320 列重排，
-    # 否则屏幕上下/左右颠倒（2026-11-19 用户实机确认）。
-    if args.orient == "landscape":
+    # 180° 翻转是与方向正交的第二维。横屏路径本来就把画面转 180° 做实机校正
+    # （2026-11-19 用户实机确认），所以「横屏 + 翻转」= 取消那次校正；
+    # 竖屏路径默认不转，「竖屏 + 翻转」就在竖屏上补一次 180°。
+    # 旋转可交换：rotate_cw(R180(I)) = R180(rotate_cw(I))，故翻转放在重排前即可。
+    if (args.orient == "landscape") != args.flip_180:
         img = img.rotate(180)
     frame = to_rgb565_le(img)
     if args.orient == "landscape":
@@ -504,6 +506,41 @@ class ScreenSession:
             self.ser = None
 
 
+def run_off(args) -> int:
+    """一次性关屏：打开串口 → 发 SCREEN_OFF → 关闭退出（供主程序退出时调用）。
+
+    LCD 显存只由 USB 供电维持：杀掉常驻推送进程、关闭 COM3 都不会清掉最后一帧，
+    屏会一直亮着旧画面（2026-12-01 实机确认）。必须显式发 SCREEN_OFF(108)。
+    不发 RESET（那会进入待机画面，仍然亮着）；只关屏，几秒内完成即退出。
+    失败一律静默返回 0——主程序退出路径上不能再抛错。
+    """
+    if serial is None or args.dry_run:
+        log("--off：无串口环境，跳过")
+        return 0
+    port = args.port or auto_port()
+    if not port:
+        log("--off：未发现屏幕串口，跳过关屏")
+        return 0
+    try:
+        ser = serial.Serial(
+            port,
+            baudrate=args.baud,
+            timeout=args.serial_timeout,
+            rtscts=not args.no_rtscts,
+        )
+        # 与点亮流程同款节奏：DTR 拉高后屏幕需要片刻才接受命令
+        time.sleep(1.0)
+        ser.write(bytes([0, 0, 0, 0, 0, Command.SCREEN_OFF]))
+        ser.flush()
+        time.sleep(0.5)
+        ser.close()
+        log(f"--off：已向 {port} 发送 SCREEN_OFF，屏幕熄灭")
+        return 0
+    except Exception as e:  # noqa: BLE001 - 退出路径必须吞掉一切错误
+        log(f"--off 失败（忽略，屏可能已拔/已关）：{e}")
+        return 0
+
+
 def run_partial_loop(args) -> int:
     """常驻主循环：数据变化 / 时钟每分钟 → 脏矩形局部刷新。"""
     dev = Turing35RevA()
@@ -512,7 +549,7 @@ def run_partial_loop(args) -> int:
         log("未发现屏幕串口，可用 --port COMx 指定")
         return 2
     log(f"[局部刷新模式] 启动 port={port or 'dry-run'} interval={args.interval}s "
-        f"orient={args.orient}（串口常开，仅首次 RESET）")
+        f"orient={args.orient} flip={'on' if args.flip_180 else 'off'}（串口常开，仅首次 RESET）")
 
     session = None
     if not args.dry_run:
@@ -607,6 +644,7 @@ def run_loop(args) -> int:
         log(f"目标串口：{port}")
 
     log(f"启动：interval={args.interval}s orient={args.orient} "
+        f"flip={'on' if args.flip_180 else 'off'} "
         f"refresh={args.clock_refresh}s trigger={args.trigger or '关闭'}")
 
     last_fp = None
@@ -651,6 +689,10 @@ def parse_args(argv=None):
     ap.add_argument("--clock-refresh", type=int, default=300,
                     help="无数据变化时强制刷新时钟的周期秒（默认 300）")
     ap.add_argument("--orient", choices=["portrait", "landscape"], default="landscape")
+    ap.add_argument("--flip-180", action="store_true",
+                    help="画面再转 180°：与 --orient 组合成四种装法（横屏/横屏翻转/"
+                         "竖屏/竖屏翻转）。横屏默认已含一次 180° 实机校正，"
+                         "横屏+翻转 即取消那次校正")
     ap.add_argument("--brightness", type=int, default=50,
                     help="亮度百分比 0-100：100 最亮、0 最暗（默认 50）")
     ap.add_argument("--baud", type=int, default=115200)
@@ -683,6 +725,9 @@ def parse_args(argv=None):
     ap.add_argument("--partial", action="store_true",
                     help="常驻局部刷新模式：串口保持常开，首次全帧后只推脏矩形；"
                          "时钟每分钟即时刷新，无需 RESET（黑屏问题治本）")
+    ap.add_argument("--off", action="store_true",
+                    help="一次性关屏：发 SCREEN_OFF 后立即退出（主程序退出时调用，"
+                         "屏显存断数据不灭，须显式关屏）")
     ap.add_argument("--full-calibrate-sec", type=int, default=600,
                     help="局部模式下每隔 N 秒强制全帧校准一次，重建 last_frame 基准，"
                          "自愈屏幕与基准的失步（默认 600=10 分钟；0=禁用）")
@@ -693,6 +738,8 @@ def parse_args(argv=None):
 def main() -> int:
     setup_console_utf8()
     args = parse_args()
+    if args.off:
+        return run_off(args)
     if args.partial and not args.list:
         return run_partial_loop(args)
     return run_loop(args)

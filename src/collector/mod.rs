@@ -11,7 +11,7 @@ use anyhow::Result;
 use async_channel::{unbounded, Receiver, Sender};
 use rusqlite::Connection;
 
-use crate::core::model::{Provider, ThemeColor};
+use crate::core::model::{Provider, ScreenOrientation, ThemeColor};
 use crate::core::pricing::{Pricer, PRICING_VERSION, PRICING_VERSION_KEY};
 use crate::providers::{build_sources, default_configs, ProviderSource};
 use crate::storage::repository::{SettingsRepo, UsageRepo};
@@ -34,6 +34,12 @@ const FLOATING_WINDOW_KEY: &str = "floating.window.visible";
 
 /// Settings key for whether the Turing 3.5" screen push is enabled on scans.
 const SCREEN_PUSH_KEY: &str = "screen.push.enabled";
+
+/// Settings key for the small screen's orientation (a `ScreenOrientation` key).
+const SCREEN_ORIENTATION_KEY: &str = "screen.orientation";
+
+/// Settings key for whether the small screen picture is turned 180°.
+const SCREEN_FLIP_KEY: &str = "screen.flip180";
 
 /// Settings key + current value for the CodeBuddy fingerprint scheme. Bumping
 /// the value triggers a one-time rebuild of CodeBuddy rows so they land with the
@@ -247,6 +253,39 @@ impl Collector {
     pub fn set_screen_push_enabled(&self, enabled: bool) -> Result<()> {
         let conn = self.db.lock().expect("db lock poisoned");
         SettingsRepo::new(&conn).set(SCREEN_PUSH_KEY, if enabled { "true" } else { "false" })
+    }
+
+    /// How the Turing 3.5" screen is mounted (defaults to landscape, which is
+    /// both the pusher's own default and the layout the screen was tuned for).
+    pub fn screen_orientation(&self) -> ScreenOrientation {
+        let conn = self.db.lock().expect("db lock poisoned");
+        SettingsRepo::new(&conn)
+            .get(SCREEN_ORIENTATION_KEY)
+            .ok()
+            .flatten()
+            .map(|value| ScreenOrientation::from_key(&value))
+            .unwrap_or_default()
+    }
+
+    pub fn set_screen_orientation(&self, orientation: ScreenOrientation) -> Result<()> {
+        let conn = self.db.lock().expect("db lock poisoned");
+        SettingsRepo::new(&conn).set(SCREEN_ORIENTATION_KEY, orientation.key())
+    }
+
+    /// Whether the small screen picture is turned 180° (defaults to off).
+    pub fn screen_flip(&self) -> bool {
+        let conn = self.db.lock().expect("db lock poisoned");
+        SettingsRepo::new(&conn)
+            .get(SCREEN_FLIP_KEY)
+            .ok()
+            .flatten()
+            .map(|value| value == "true")
+            .unwrap_or(false)
+    }
+
+    pub fn set_screen_flip(&self, flip: bool) -> Result<()> {
+        let conn = self.db.lock().expect("db lock poisoned");
+        SettingsRepo::new(&conn).set(SCREEN_FLIP_KEY, if flip { "true" } else { "false" })
     }
 
     /// Persist the desktop window size (logical px) so the next launch can

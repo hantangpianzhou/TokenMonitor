@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    div, px, Anchor, AnyElement, App, Context, Hsla, InteractiveElement, IntoElement,
+    div, px, Anchor, AnyElement, App, Context, ElementId, Hsla, InteractiveElement, IntoElement,
     ParentElement, SharedString, StatefulInteractiveElement, StyleRefinement, Styled, WeakEntity,
     Window,
 };
@@ -17,11 +17,11 @@ use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::setting::{SettingField, SettingGroup, SettingItem, SettingPage, Settings};
 use gpui_component::switch::Switch;
 use gpui_component::text::TextView;
-use gpui_component::{h_flex, v_flex, Disableable, IconName, StyledExt};
+use gpui_component::{h_flex, v_flex, ActiveTheme, Disableable, IconName, StyledExt};
 
 use crate::app::app::TokenMonitorApp;
 use crate::app::state::ScanInterval;
-use crate::core::model::ThemeColor;
+use crate::core::model::{ScreenOrientation, ThemeColor};
 use crate::core::update::UpdateState;
 
 use crate::ui::page_shell;
@@ -109,6 +109,8 @@ fn general_page(weak: &WeakEntity<TokenMonitorApp>) -> SettingPage {
         SettingGroup::new()
             .item(autostart_item(&weak))
             .item(screen_push_item(&weak))
+            .item(screen_orientation_item(&weak))
+            .item(screen_flip_item(&weak))
             .item(scan_interval_item(&weak))
             .item(SettingItem::new("主题色", theme_color_field(&weak))),
     )
@@ -187,6 +189,104 @@ fn screen_push_item(weak: &WeakEntity<TokenMonitorApp>) -> SettingItem {
         )
     })
     .keywords(["数显推送", "小屏", "图灵", "screen"])
+}
+
+/// "推送方向" row: which way the small screen is mounted, immediately below the
+/// push switch because it only affects that push.
+///
+/// A two-option segmented control rather than a dropdown: there are exactly two
+/// mountings, and seeing both side by side reads as "turn it" instead of hidden
+/// behind a caret. The value is stored, not derived from the process, so it can
+/// be set before the push is ever switched on.
+fn screen_orientation_item(weak: &WeakEntity<TokenMonitorApp>) -> SettingItem {
+    let weak = weak.clone();
+    SettingItem::render(move |_, _, cx: &mut App| {
+        let p = crate::ui::palette(cx);
+        let track = *cx.theme().tokens.tab_bar_segmented;
+        let current = weak
+            .read_with(cx, |app, _| app.screen_orientation)
+            .unwrap_or_default();
+        let weak = weak.clone();
+        setting_row(
+            "推送方向",
+            orientation_segmented(current, weak, &p, track),
+            &p,
+        )
+    })
+    .keywords(["推送方向", "方向", "横屏", "竖屏", "旋转", "orientation"])
+}
+
+/// "画面翻转" row: turns the picture 180° on top of the orientation, covering a
+/// screen mounted upside down. Orthogonal to the direction row — the two values
+/// combine into the four possible mountings.
+fn screen_flip_item(weak: &WeakEntity<TokenMonitorApp>) -> SettingItem {
+    let weak = weak.clone();
+    SettingItem::render(move |_, _, cx: &mut App| {
+        let p = crate::ui::palette(cx);
+        let flipped = weak
+            .read_with(cx, |app, _| app.screen_flip)
+            .unwrap_or(false);
+        let weak = weak.clone();
+        setting_row(
+            "画面翻转（180°）",
+            Switch::new("screen-flip-switch")
+                .checked(flipped)
+                .on_click(move |checked: &bool, _, cx: &mut App| {
+                    let _ = weak.update(cx, |this, cx| this.select_screen_flip(*checked, cx));
+                })
+                .into_any_element(),
+            &p,
+        )
+    })
+    .keywords(["翻转", "倒置", "180", "flip"])
+}
+
+/// Segmented 横屏 / 竖屏 control drawn on a track, the selected option as a
+/// raised pill (same construction as the dashboard time-range tab bar).
+fn orientation_segmented(
+    current: ScreenOrientation,
+    weak: WeakEntity<TokenMonitorApp>,
+    p: &crate::ui::Palette,
+    track: Hsla,
+) -> AnyElement {
+    h_flex()
+        .gap(px(2.0))
+        .p(px(3.0))
+        .rounded(p.radius)
+        .bg(track)
+        .children(
+            ScreenOrientation::ALL
+                .iter()
+                .enumerate()
+                .map(|(ix, orientation)| {
+                    let orientation = *orientation;
+                    let selected = current == orientation;
+                    let weak = weak.clone();
+                    div()
+                        .id(ElementId::Name(format!("screen-orient-{ix}").into()))
+                        .w(px(56.0))
+                        .h(px(24.0))
+                        .rounded(px(5.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_sm()
+                        .text_color(if selected {
+                            p.foreground
+                        } else {
+                            p.muted_foreground
+                        })
+                        .when(selected, |this| this.bg(p.selected))
+                        .cursor_pointer()
+                        .on_click(move |_, _, cx: &mut App| {
+                            let _ = weak.update(cx, |this, cx| {
+                                this.select_screen_orientation(orientation, cx);
+                            });
+                        })
+                        .child(orientation.label())
+                }),
+        )
+        .into_any_element()
 }
 
 /// "扫描间隔" row: dropdown of the rescan intervals, reading/writing the live

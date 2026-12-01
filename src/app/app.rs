@@ -18,7 +18,7 @@ use rusqlite::Connection;
 
 use crate::collector::{scheduler, Collector, CollectorEvent};
 use crate::core::aggregation::SumStats;
-use crate::core::model::{Provider, ThemeColor, TimeWindow};
+use crate::core::model::{Provider, ScreenOrientation, ThemeColor, TimeWindow};
 use crate::platform::{
     get_floating_hwnd, install_ball_drag, is_floating_visible, register_floating_hwnd,
     set_always_on_top, set_floating_visible, show_window,
@@ -83,6 +83,12 @@ pub struct TokenMonitorApp {
     pub autostart_enabled: bool,
     /// Whether to push token usage to the Turing 3.5" screen after each scan.
     pub screen_push_enabled: bool,
+    /// How that screen is mounted (landscape / portrait). Persisted; the push
+    /// process takes it as a spawn-time argument, so changing it restarts it.
+    pub screen_orientation: ScreenOrientation,
+    /// Whether the small screen picture is turned 180° on top of the
+    /// orientation. Same spawn-time semantics as `screen_orientation`.
+    pub screen_flip: bool,
     /// Owns the resident screen-push child process (full frame once, then local
     /// region updates driven by scan notifications + per-minute clock).
     screen_push: crate::app::screen_push::ScreenPush,
@@ -163,6 +169,8 @@ impl TokenMonitorApp {
         let skipped_update_version = collector.skipped_update_version();
         let theme_color = collector.theme_color();
         let screen_push_enabled = collector.screen_push_enabled();
+        let screen_orientation = collector.screen_orientation();
+        let screen_flip = collector.screen_flip();
 
         // Stateful dropdown / date-picker entities live for the app's lifetime;
         // recreating them each render would reset open state on every notify.
@@ -224,6 +232,8 @@ impl TokenMonitorApp {
             autostart_enabled: false,
             autostart_seq: Arc::new(AtomicU64::new(0)),
             screen_push_enabled,
+            screen_orientation,
+            screen_flip,
             screen_push: crate::app::screen_push::ScreenPush::new(),
             trae_ingest: crate::app::trae_ingest::TraeIngest::new(trae_done_tx),
             trae_done_rx,
@@ -237,7 +247,10 @@ impl TokenMonitorApp {
         // （首次 RESET + 全帧建基准，之后每分钟局部刷时钟）。短命进程模型
         // 做不到时钟即时刷新，故改为常驻。关闭/退出由 ScreenPush::drop 兜底。
         if app.screen_push_enabled {
-            if let Err(e) = app.screen_push.ensure_running() {
+            if let Err(e) = app
+                .screen_push
+                .ensure_running(app.screen_orientation, app.screen_flip)
+            {
                 eprintln!("[TokenMonitor] screen push start: {e}");
             }
         }
@@ -429,13 +442,64 @@ impl TokenMonitorApp {
             self.state.last_error = Some(format!("保存数显开关: {e}"));
         }
         // 打开：拉起常驻进程（首次 RESET + 全帧，之后它自己每分钟局部刷时钟、
-        // 数据变化即时推局部）；关闭：kill 常驻进程释放 COM3，屏幕回到待机。
+        // 数据变化即时推局部）；关闭：kill 常驻进程释放 COM3，并发 SCREEN_OFF
+        // 熄屏（显存靠 USB 维持，不主动关屏会一直亮着旧画面）。
         if enabled {
-            if let Err(e) = self.screen_push.ensure_running() {
+            if let Err(e) = self
+                .screen_push
+                .ensure_running(self.screen_orientation, self.screen_flip)
+            {
                 eprintln!("[TokenMonitor] screen push start: {e}");
             }
         } else {
-            self.screen_push.stop();
+            self.screen_push.stop(true);
+        }
+        cx.notify();
+    }
+
+    /// Change how the small screen is mounted (landscape / portrait).
+    ///
+    /// `--orient` is fixed when the push process spawns, so a live switch means
+    /// restarting it (kill → RESET + full frame in the new layout). With the
+    /// push switch off this only stores the preference — the next start picks
+    /// it up, and waking the process just to re-lay-out an unused screen would
+    /// be wrong.
+    pub fn select_screen_orientation(
+        &mut self,
+        orientation: ScreenOrientation,
+        cx: &mut Context<Self>,
+    ) {
+        if self.screen_orientation == orientation {
+            return;
+        }
+        self.screen_orientation = orientation;
+        if let Err(e) = self.collector.set_screen_orientation(orientation) {
+            self.state.last_error = Some(format!("保存数显方向: {e}"));
+        }
+        if self.screen_push_enabled {
+            if let Err(e) = self.screen_push.restart(orientation, self.screen_flip) {
+                self.state.last_error = Some(format!("切换数显方向: {e}"));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Turn the small screen picture 180° on top of its orientation (covers a
+    /// screen that is mounted upside down). Same restart semantics: the flag is
+    /// a spawn-time argument, and with the push switched off this only stores
+    /// the preference.
+    pub fn select_screen_flip(&mut self, flip: bool, cx: &mut Context<Self>) {
+        if self.screen_flip == flip {
+            return;
+        }
+        self.screen_flip = flip;
+        if let Err(e) = self.collector.set_screen_flip(flip) {
+            self.state.last_error = Some(format!("保存数显翻转: {e}"));
+        }
+        if self.screen_push_enabled {
+            if let Err(e) = self.screen_push.restart(self.screen_orientation, flip) {
+                self.state.last_error = Some(format!("切换数显翻转: {e}"));
+            }
         }
         cx.notify();
     }
