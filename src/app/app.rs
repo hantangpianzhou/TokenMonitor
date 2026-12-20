@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use async_channel::{bounded, Receiver, Sender};
 use chrono::{NaiveDate, Utc};
@@ -11,6 +12,7 @@ use gpui::{
 };
 use gpui_component::calendar::Date;
 use gpui_component::date_picker::{DatePickerEvent, DatePickerState};
+use gpui_component::input::InputState;
 use gpui_component::select::{SelectEvent, SelectState};
 use gpui_component::{v_flex, Colorize, IndexPath};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -56,6 +58,9 @@ pub struct TokenMonitorApp {
     pub weak_self: WeakEntity<TokenMonitorApp>,
     /// Keeps the periodic auto-rescan thread alive for the app's lifetime.
     _scheduler: std::thread::JoinHandle<()>,
+    /// Keeps the provider-directory watcher alive; dropping it stops
+    /// `CollectorEvent::Watch`, which is the lamp's only activity signal.
+    _watcher: Option<crate::collector::watcher::FileWatcher>,
     _view_tx: Sender<ViewSnapshot>,
     view_rx: Receiver<ViewSnapshot>,
     view_seq: u64,
@@ -66,6 +71,17 @@ pub struct TokenMonitorApp {
     /// connection instead of spawning a fresh thread + open per refresh.
     agg_req_tx: Sender<AggRequest>,
     _agg_worker: std::thread::JoinHandle<()>,
+    /// Text inputs for the TeleAgent credential form on the settings page.
+    /// Held on the app so typing is not lost when the page re-renders.
+    pub teleagent_token_input: Entity<InputState>,
+    pub teleagent_userid_input: Entity<InputState>,
+    /// Text input for the WorkBuddy session cookie on the settings page.
+    pub workbuddy_cookie_input: Entity<InputState>,
+    /// Text input for the Trae CN session cookie on the settings page.
+    pub trae_cookie_input: Entity<InputState>,
+    /// The dropdown credential form, embedded directly in the settings page.
+    /// Held on the app so its input state and select survive page re-renders.
+    pub credentials_view: Entity<super::credentials_window::CredentialsView>,
     /// Stateful dropdown / date-picker entities for the charts page controls.
     pub chart_metric_select: Entity<SelectState<Vec<ChartMetric>>>,
     pub chart_app_select: Entity<SelectState<Vec<ChartApp>>>,
@@ -104,6 +120,12 @@ pub struct TokenMonitorApp {
     /// Wakes the scheduler thread when the interval changes so the new value
     /// takes effect immediately instead of after the old cycle elapses.
     scheduler_wake: std::sync::mpsc::Sender<()>,
+    /// Last provider data-file write observed through `CollectorEvent::Watch`.
+    /// This is the app-side truth for the floating ball's activity lamp; the
+    /// ball only receives the instant and judges busy/idle itself in `render`
+    /// against a 60 s deadline, so an agent that stops writing falls back to
+    /// green on the ball's existing heartbeat without any timer here.
+    last_agent_activity: Option<Instant>,
     /// Weak handle to the floating usage-ball window, if it has been opened.
     /// Windows-only: the ball is a separate always-on-top GPUI window.
     #[cfg(target_os = "windows")]
@@ -123,6 +145,17 @@ impl TokenMonitorApp {
         // its own to open a DB connection) so it can persist its visibility
         // preference on close.
         COLLECTOR.set(collector.clone()).ok();
+        // Watch every provider data root so a file write from a running agent
+        // reaches the collector's event channel as `CollectorEvent::Watch` —
+        // that event drives the lamp, the persisted activity stamp and the
+        // screen push. The guard is stored on the app for its lifetime.
+        let watcher = match collector.start_watcher() {
+            Ok(w) => Some(w),
+            Err(e) => {
+                eprintln!("[TokenMonitor] file watcher start failed: {e}");
+                None
+            }
+        };
         let scan_interval_secs = collector.scan_interval_seconds();
         let scan_interval = Arc::new(AtomicU64::new(scan_interval_secs));
         let (scheduler_wake, scheduler_wake_rx) = std::sync::mpsc::channel();
@@ -174,6 +207,47 @@ impl TokenMonitorApp {
 
         // Stateful dropdown / date-picker entities live for the app's lifetime;
         // recreating them each render would reset open state on every notify.
+        // TeleAgent credential inputs, pre-filled with the locally stored
+        // values so the form reflects what is configured on first render.
+        let (saved_token, saved_userid) = collector.teleagent_credentials();
+        let teleagent_token_input = cx.new(|cx| {
+            let mut input =
+                InputState::new(window, cx).placeholder("粘贴 x-token（可选 operationToken 前缀）");
+            if !saved_token.is_empty() {
+                input.set_value(saved_token.clone(), window, cx);
+            }
+            input
+        });
+        let teleagent_userid_input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder("数字 userid");
+            if !saved_userid.is_empty() {
+                input.set_value(saved_userid.clone(), window, cx);
+            }
+            input
+        });
+        let saved_workbuddy_cookie = collector.workbuddy_cookie();
+        let workbuddy_cookie_input = cx.new(|cx| {
+            let mut input =
+                InputState::new(window, cx).placeholder("从浏览器复制整段 Cookie（session=...）");
+            if !saved_workbuddy_cookie.is_empty() {
+                input.set_value(saved_workbuddy_cookie.clone(), window, cx);
+            }
+            input
+        });
+        let saved_trae_cookie = collector.trae_cookie();
+        let trae_cookie_input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx)
+                .placeholder("粘贴整段 Cookie，或 Cloud-IDE-JWT 开头的 Authorization");
+            if !saved_trae_cookie.is_empty() {
+                input.set_value(saved_trae_cookie.clone(), window, cx);
+            }
+            input
+        });
+        // The settings page embeds the same dropdown credential form the
+        // standalone window uses; creating it on the main window keeps its
+        // InputStates valid and its state alive across re-renders.
+        let credentials_view =
+            cx.new(|cx| super::credentials_window::CredentialsView::new(window, cx));
         let chart_metric_select = cx.new(|cx| {
             SelectState::new(
                 ChartMetric::ALL.to_vec(),
@@ -206,12 +280,18 @@ impl TokenMonitorApp {
             focus_handle,
             weak_self: cx.weak_entity(),
             _scheduler: scheduler,
+            _watcher: watcher,
             _view_tx: view_tx,
             view_rx,
             view_seq: 0,
             applied_seq: 0,
             agg_req_tx,
             _agg_worker,
+            teleagent_token_input,
+            teleagent_userid_input,
+            workbuddy_cookie_input,
+            trae_cookie_input,
+            credentials_view,
             chart_metric_select,
             chart_app_select,
             chart_range_select,
@@ -234,6 +314,7 @@ impl TokenMonitorApp {
             screen_push_enabled,
             screen_orientation,
             screen_flip,
+            last_agent_activity: None,
             screen_push: crate::app::screen_push::ScreenPush::new(),
             trae_ingest: crate::app::trae_ingest::TraeIngest::new(trae_done_tx),
             trae_done_rx,
@@ -326,6 +407,10 @@ impl TokenMonitorApp {
             .detach();
         }
 
+        // Credit snapshot: show the last-known values immediately from SQLite,
+        // then refresh every configured provider (the refresh is a no-op when
+        // no credentials are set, so no need to check here).
+        app.load_credits(cx);
         app.spawn_event_loop(cx);
         // Install the accent before the first frame, so the very first paint is
         // already correct instead of flashing gpui_component's Light default.
@@ -333,6 +418,8 @@ impl TokenMonitorApp {
         app.refresh_autostart_enabled(cx);
         app.trigger_scan(cx); // initial auto-scan so data shows without manual action
         app.refresh_view(cx); // async: returns immediately, fills state in background
+        app.refresh_credits(cx); // async network fetch of the account-side balance
+        app.start_periodic_credit_refresh(cx); // hourly low-frequency refresh afterwards
         app
     }
 
@@ -349,6 +436,15 @@ impl TokenMonitorApp {
             Err(e) => self.state.last_error = Some(format!("failed to start scan: {e}")),
         }
         cx.notify();
+    }
+
+    /// Manual refresh from the top bar / tray / floating ball: re-scan usage
+    /// sources and fetch the credit snapshot on demand. `refresh_credits`
+    /// de-dupes via `CreditFetchState::Fetching`, so repeated clicks while a
+    /// fetch is in flight issue only one round of HTTP requests.
+    pub fn manual_refresh(&mut self, cx: &mut Context<Self>) {
+        self.trigger_scan(cx);
+        self.refresh_credits(cx);
     }
 
     /// Update the periodic rescan interval: persist it, wake the scheduler so
@@ -713,6 +809,24 @@ impl TokenMonitorApp {
                 self.state.scan_status = ScanStatus::Failed { error };
             }
             CollectorEvent::Watch(_) => {
+                // A provider data-file write is our only signal that an agent
+                // is running (TokenMonitor observes usage files, it does not
+                // hook agent processes). Stamp it and hand it to the ball —
+                // the ball's render judges red vs green against a 60 s deadline.
+                let now = Instant::now();
+                self.last_agent_activity = Some(now);
+                self.note_floating_agent_activity(now, cx);
+                // 小屏状态灯：把同一时刻的墙钟时间戳落库，供另一个进程的屏幕
+                // 程序读库判忙闲；再写触发文件让它立刻推一帧，不等下次 15s 轮询。
+                // 挂在开关上：notify() 发现进程没跑会顺手拉起它，关着开关不该唤醒。
+                if self.screen_push_enabled {
+                    if let Err(e) = self.collector.note_agent_activity() {
+                        eprintln!("[TokenMonitor] save agent activity: {e}");
+                    }
+                    if let Err(e) = self.screen_push.notify() {
+                        eprintln!("[TokenMonitor] screen push notify (activity): {e}");
+                    }
+                }
                 let _ = self.collector.scan_async();
             }
         }
@@ -756,6 +870,29 @@ impl TokenMonitorApp {
             }
         }
     }
+
+    /// Forward a fresh agent-activity stamp to the floating ball's lamp.
+    /// `#[cfg(windows)]` because the ball itself is Windows-only; on other
+    /// targets the app still records `last_agent_activity` but has no ball to
+    /// push to.
+    #[cfg(target_os = "windows")]
+    fn note_floating_agent_activity(&self, at: Instant, cx: &mut Context<Self>) {
+        if let Some(f) = &self.floating {
+            if let Some(f) = f.upgrade() {
+                f.update(cx, |view, cx| {
+                    view.note_agent_activity(at);
+                    // Repaint the ball now so the lamp turns red on this event
+                    // instead of waiting for the next heartbeat tick.
+                    cx.notify();
+                });
+            }
+        }
+    }
+
+    /// Non-Windows stub: the field is still stamped in `handle_collector_event`
+    /// but there is no floating ball to light.
+    #[cfg(not(target_os = "windows"))]
+    fn note_floating_agent_activity(&self, _at: Instant, _cx: &mut Context<Self>) {}
 
     /// Mirror the floating ball's docked state so it animates between its
     /// circle and square forms. Called from the tray-command loop when the
@@ -1173,11 +1310,74 @@ pub fn ensure_floating_window(cx: &mut App) {
         persist_floating_visible(true);
         if let Ok(entity) = handle.entity(cx) {
             if let Some(app) = APP_WEAK.get().and_then(|w| w.upgrade()) {
-                app.update(cx, |app, _| app.floating = Some(entity.downgrade()));
+                app.update(cx, |app, cx| {
+                    app.floating = Some(entity.downgrade());
+                    // The ball may be opened long after an agent started
+                    // writing. Seed its lamp with the last observed activity
+                    // so it opens red rather than waiting for the next write.
+                    if let Some(at) = app.last_agent_activity {
+                        app.note_floating_agent_activity(at, cx);
+                    }
+                });
             }
         }
     }
     OPENING.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Native handle of the standalone credentials window. `0` means it has never
+/// been opened. Kept here (rather than in the view) so both entry points —
+/// the tray menu and the top-bar button — can reuse the same singleton.
+#[cfg(target_os = "windows")]
+static CREDENTIALS_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+#[cfg(target_os = "windows")]
+fn credentials_hwnd() -> isize {
+    CREDENTIALS_HWND.load(Ordering::SeqCst)
+}
+
+/// Open (or focus) the standalone credentials window. Both entry points call
+/// this: the tray's `凭据` item via `TrayCommand`, and the top-bar button
+/// directly. Re-entry is guarded the same way as the floating ball — the hwnd
+/// is only written inside `open_window`'s constructor, so two calls arriving
+/// before that callback would otherwise create two windows.
+pub fn ensure_credentials_window(cx: &mut App) {
+    #[cfg(target_os = "windows")]
+    {
+        static OPENING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let hwnd = credentials_hwnd();
+        if hwnd != 0 && crate::platform::is_window_alive(hwnd) {
+            show_window(hwnd, true);
+            return;
+        }
+        if OPENING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let bounds = Bounds::centered(None, size(px(480.0), px(400.0)), cx);
+        let handle = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(400.0), px(420.0))),
+                ..Default::default()
+            },
+            |window, cx| {
+                #[cfg(target_os = "windows")]
+                if let Ok(h) = HasWindowHandle::window_handle(&*window) {
+                    if let RawWindowHandle::Win32(win) = h.as_raw() {
+                        CREDENTIALS_HWND.store(win.hwnd.get() as isize, Ordering::SeqCst);
+                    }
+                }
+                let view = cx.new(|cx| super::credentials_window::CredentialsView::new(window, cx));
+                cx.new(|cx| gpui_component::Root::new(view, window, cx).bordered(false))
+            },
+        );
+        if handle.is_err() {
+            CREDENTIALS_HWND.store(0, Ordering::SeqCst);
+        }
+        OPENING.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = cx;
 }
 
 /// Mirror the floating ball's visibility into the settings table, so the next

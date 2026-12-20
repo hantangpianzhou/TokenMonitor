@@ -56,6 +56,7 @@ const TRAY_ID: u32 = 1;
 const TRAY_CMD_TOGGLE_WINDOW: usize = 1;
 const TRAY_CMD_EXIT: usize = 2;
 const TRAY_CMD_FLOATING: usize = 3;
+const TRAY_CMD_CREDENTIALS: usize = 4;
 
 /// Commands the tray icon sends to the GPUI app.
 ///
@@ -74,6 +75,10 @@ pub enum TrayCommand {
     Floating,
     Quit,
     Refresh,
+    /// Open the standalone credentials window (same one the top-bar button
+    /// opens). Needs to cross into GPUI because only the app can create a
+    /// GPUI window.
+    Credentials,
     /// Where the ball was dropped: `Some(edge)` if it landed against a screen
     /// edge (docked, square form), `None` if it landed free (circle form).
     Dock(Option<super::DockEdge>),
@@ -90,6 +95,8 @@ pub(crate) enum BallMenuAction {
     ToggleMain,
     /// 显示/隐藏悬浮窗 — crosses into GPUI as `TrayCommand::Floating`.
     ToggleFloating,
+    /// 凭据 — crosses into GPUI as `TrayCommand::Credentials`.
+    Credentials,
     /// 退出 — whole-process teardown via [`quit_app`].
     Quit,
 }
@@ -103,6 +110,7 @@ pub(crate) fn ball_menu_command(id: usize) -> Option<BallMenuAction> {
     match id {
         TRAY_CMD_TOGGLE_WINDOW => Some(BallMenuAction::ToggleMain),
         TRAY_CMD_FLOATING => Some(BallMenuAction::ToggleFloating),
+        TRAY_CMD_CREDENTIALS => Some(BallMenuAction::Credentials),
         TRAY_CMD_EXIT => Some(BallMenuAction::Quit),
         _ => None,
     }
@@ -339,6 +347,10 @@ unsafe extern "system" fn main_subclass_proc(
                 send_tray_command(TrayCommand::Floating);
                 0
             }
+            TRAY_CMD_CREDENTIALS => {
+                send_tray_command(TrayCommand::Credentials);
+                0
+            }
             TRAY_CMD_EXIT => {
                 quit_app();
                 0
@@ -408,9 +420,11 @@ unsafe fn append_context_items(menu: isize) {
     } else {
         wide("显示悬浮窗")
     };
+    let credentials = wide("积分账户凭据");
     let exit = wide("退出");
     AppendMenuW(menu, MF_STRING, TRAY_CMD_TOGGLE_WINDOW, main_label.as_ptr());
     AppendMenuW(menu, MF_STRING, TRAY_CMD_FLOATING, floating_label.as_ptr());
+    AppendMenuW(menu, MF_STRING, TRAY_CMD_CREDENTIALS, credentials.as_ptr());
     AppendMenuW(menu, MF_STRING, TRAY_CMD_EXIT, exit.as_ptr());
 }
 
@@ -518,6 +532,10 @@ pub(crate) unsafe fn handle_ball_menu_command(wparam: usize) -> bool {
         }
         Some(BallMenuAction::ToggleFloating) => {
             send_tray_command(TrayCommand::Floating);
+            true
+        }
+        Some(BallMenuAction::Credentials) => {
+            send_tray_command(TrayCommand::Credentials);
             true
         }
         Some(BallMenuAction::Quit) => {

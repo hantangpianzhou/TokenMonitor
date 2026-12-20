@@ -29,6 +29,10 @@ from datetime import datetime, timedelta, timezone
 from render_screen import load_from_db, demo_data, render, to_rgb565_le, fmt_wan
 from send_to_screen import Command, Turing35RevA, Orientation, list_ports
 
+# 呼吸帧间隔：与 render_screen.BREATH_STEPS(8) / BREATH_PERIOD_S(2.0) 对应，
+# 250ms 一档。仅 agent 忙时采用；空闲仍按 --interval（常驻进程传 15s）轮询。
+BREATH_TICK_S = 0.25
+
 try:
     import serial
 except ImportError:
@@ -106,6 +110,10 @@ def data_fingerprint(data: dict) -> tuple:
         data.get("last_activity", "--:--"),
         tuple((n, v) for n, v in data.get("providers", [])),
         data.get("theme", ""),
+        # 状态灯：忙/闲切换要立刻上屏；忙时相位档变化驱动呼吸帧（8 档/2s）。
+        # 空闲相位恒为固定值，不产生无意义重推。
+        data.get("agent_busy", False),
+        data.get("lamp_phase", 0) if data.get("agent_busy") else -1,
     )
 
 
@@ -610,7 +618,11 @@ def run_partial_loop(args) -> int:
 
             if args.once:
                 break
-            time.sleep(args.interval)
+            # agent 忙时缩到 0.25s 轮询：相位每 250ms 跳一档（8 档/2s），
+            # 指纹随之变化 → 只推灯区那一小块脏矩形。空闲恢复 15s，零打扰。
+            # 60s 无写入后 load_from_db 自然判闲、相位冻结，自动停呼吸帧。
+            sleep_s = BREATH_TICK_S if data.get("agent_busy") else args.interval
+            time.sleep(sleep_s)
     except KeyboardInterrupt:
         log("已停止（Ctrl+C）")
     finally:

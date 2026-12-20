@@ -5,7 +5,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use gpui::{Bounds, Pixels};
 
 use crate::core::aggregation::SumStats;
-use crate::core::model::{Period, Provider, TimeWindow};
+use crate::core::model::{CreditLot, Period, Provider, TimeWindow};
 
 /// The active navigation page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -136,6 +136,22 @@ pub enum ScanStatus {
     },
 }
 
+/// State of the account-side credit snapshot for a provider.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum CreditFetchState {
+    #[default]
+    Idle,
+    Fetching,
+    /// Latest successful fetch: when, how many lots were stored, and any
+    /// non-fatal provider-specific failures (e.g. one stale cookie).
+    Fetched {
+        at: DateTime<Utc>,
+        count: usize,
+        warnings: Vec<String>,
+    },
+    Failed(String),
+}
+
 /// App-wide UI state.
 #[derive(Debug, Clone, Default)]
 pub struct AppState {
@@ -156,6 +172,10 @@ pub struct AppState {
     pub by_day: Vec<(String, SumStats)>,
     pub charts: ChartsState,
     pub report: ReportState,
+    /// Account-side credit lots across providers (TeleAgent + WorkBuddy),
+    /// loaded from the `credit_entries` snapshot table. Separate from usage stats.
+    pub credits: Vec<CreditLot>,
+    pub credit_state: CreditFetchState,
     /// Hovered heatmap cell, used to render the report page's per-day tooltip.
     pub report_hover: Option<ReportHover>,
 }

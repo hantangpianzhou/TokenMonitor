@@ -45,6 +45,19 @@ CREATE TABLE IF NOT EXISTS quotas (
     PRIMARY KEY (provider, period)
 );
 
+CREATE TABLE IF NOT EXISTS credit_entries (
+    key         TEXT PRIMARY KEY,                       -- provider|plan_code|expires_at
+    provider    TEXT    NOT NULL,                       -- 'teleagent' | 'trae' | ...
+    label       TEXT    NOT NULL DEFAULT '',
+    remaining   REAL    NOT NULL DEFAULT 0,
+    total       REAL    NOT NULL DEFAULT 0,
+    expires_at  TEXT,                                   -- RFC3339 UTC; NULL = 永久
+    plan_code   TEXT    NOT NULL DEFAULT '',
+    source      TEXT    NOT NULL DEFAULT 'manual',      -- 'api' | 'manual'
+    captured_at TEXT    NOT NULL                        -- RFC3339 UTC
+);
+CREATE INDEX IF NOT EXISTS idx_credit_provider_expiry ON credit_entries(provider, expires_at);
+
 CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL

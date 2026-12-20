@@ -9,6 +9,11 @@
 //! token count and the period it was aggregated over ("今日" / "本周" / …) are
 //! overlaid on the sphere; data is pushed from `TokenMonitorApp`.
 //!
+//! A small **agent activity lamp** sits at the ball's bottom centre: red
+//! while a provider data-file write was seen recently, green when idle (see
+//! [`AGENT_BUSY_AFTER`]). It is a separate dot — the sphere keeps the theme
+//! accent, so switching themes still recolours the ball normally.
+//!
 //! Dropped against the left or right screen edge it **docks** into a rounded
 //! square instead — see "Two forms, one card" below.
 //!
@@ -146,6 +151,7 @@
 //! cannot swallow hover or press events, and "where the widget is" for the user
 //! is the card, not the rectangle.
 
+use super::hsla_from_hex;
 use crate::platform::frame_log;
 use gpui::{
     div, ease_in_out, percentage, px, Animation, AnimationExt, BoxShadow, Context, Font,
@@ -240,6 +246,35 @@ const DOCK_SIDE_RATIO: f32 = 0.62;
 /// Duration of the circle ↔ square morph.
 const MORPH_DURATION: Duration = Duration::from_millis(240);
 
+/// An agent is considered actively running while a provider data-file write
+/// (a `CollectorEvent::Watch`) happened less than this long ago. After that
+/// the ball falls back to green on its own — no extra timer is needed: the
+/// presentation heartbeat below repaints every 800 ms, and `render` re-reads
+/// the deadline each time.
+const AGENT_BUSY_AFTER: Duration = Duration::from_secs(60);
+/// Fixed red / green for the small activity lamp above the text. Deliberately
+/// not theme colours: red means "agent running", green means "idle" — a
+/// semantic the user must read identically in every theme, while the sphere
+/// itself keeps its normal theme accent. The idle green is the bright neon
+/// green `#38ff6b`, matching the screen lamp.
+const AGENT_BUSY_HEX: u32 = 0xff_423a;
+const AGENT_IDLE_HEX: u32 = 0x38_ff_6b;
+/// Distance (px) kept between the lamp's bottom and the label's glyph top in
+/// every form (round ball and docked square). Anchoring the lamp a fixed gap
+/// above the label keeps the two reading as a pair: the dot no longer floats
+/// off to the rim, the gap does not open into a void as usage grows or when
+/// the ball docks into its square, and the text stays centred.
+const LAMP_LABEL_GAP_PX: f32 = 3.5;
+/// Lamp centre x, as a fraction of the ball diameter: **centred** on the
+/// vertical axis (0.50) — a status LED on the centreline, not a corner trinket.
+const LAMP_CX_RATIO: f32 = 0.50;
+/// Lamp radius: a small 5.5 px, capped to a fraction of the ball so it never
+/// crowds the rim. The docked square's cap is tighter (see [`OverlayLayout`])
+/// so the dot stays clear of the label's glyph top inside the smaller square.
+const LAMP_RADIUS_PX: f32 = 5.5;
+const LAMP_R_MAX_RATIO: f32 = 0.049;
+const LAMP_R_MAX_RATIO_DOCKED: f32 = 0.036;
+
 /// Top sheen: a white wash anchored at the top edge fading to nothing, drawn as
 /// a circle *the same diameter as the ball* so it cannot change the silhouette.
 /// A gradient (not a hard-edged highlight disc) is what keeps the sphere read:
@@ -268,37 +303,74 @@ const RIM_ALPHA: f32 = 0.22;
 /// is at its smallest and the two collide head-on). Keeping `cx + r <= 0.35`
 /// pins every highlight to the left of the label no matter how the ball is
 /// sized; [`speculars_stay_clear_of_the_label_column`] guards that bound.
-const SPECULARS: [(f32, f32, f32, f32); 2] = [(0.24, 0.16, 0.05, 0.55), (0.46, 0.075, 0.024, 0.32)];
+const SPECULARS: [(f32, f32, f32, f32); 2] = [(0.24, 0.16, 0.05, 0.55), (0.44, 0.07, 0.024, 0.32)];
 
 /// Fraction of the ball's inscribed square the overlay text may use. The
 /// inscribed square is inside the circle by definition, so anything that fits it
 /// cannot break the circular silhouette.
 const TEXT_BOX_FRACTION: f32 = 0.92;
 /// Ceiling on the number's font size, as a fraction of the ball diameter.
-const NUM_CAP_RATIO: f32 = 0.26;
+/// Trimmed from 0.26 so the anchored lamp (a fixed gap above the label) sits
+/// at a comfortable 0.17–0.19 of the ball rather than hugging the top rim.
+const NUM_CAP_RATIO: f32 = 0.23;
+/// Docked-square ceiling on the number's font size. The square is only
+/// [`DOCK_SIDE_RATIO`] of the ball's side (~69 px at the zero-usage floor), so
+/// the round cap would fill the whole card and leave no air around the stack.
+const NUM_CAP_RATIO_DOCKED: f32 = 0.215;
 /// Ceiling on the period label's font size, as a fraction of the ball diameter.
 /// Always held below [`NUM_CAP_RATIO`]: the count is what the ball is for, the
 /// label only qualifies it.
-const LABEL_CAP_RATIO: f32 = 0.15;
+const LABEL_CAP_RATIO: f32 = 0.138;
+/// Docked-square ceiling on the period label's font size — tighter for the
+/// same reason as [`NUM_CAP_RATIO_DOCKED`], keeping the label clear of the lamp.
+const LABEL_CAP_RATIO_DOCKED: f32 = 0.12;
 /// The period label is also capped at this fraction of the number's **fitted**
 /// size — not of the ball. The number is scaled down to fit the ball, while two
 /// CJK glyphs are far narrower than an 8-digit grouped count, so a label capped
 /// only against the ball would keep its full (larger) size and end up towering
 /// over the count it is supposed to qualify.
 const LABEL_OF_NUM: f32 = 0.62;
-/// Vertical centre of the refresh icon, as a fraction of the ball diameter.
-/// Pinned near the bottom of the ball, below the count.
-const ICON_CY_RATIO: f32 = 0.80;
-/// Line box of a text line, in em units of its font size, as GPUI lays it out
-/// here. Backed out of a screenshot of the broken zero-usage ball: the glyph
-/// gap between label and count matched ~1.6em line boxes plus the flex gap.
-const LINE_HEIGHT_EM: f32 = 1.6;
-/// Distance from a line's *box bottom* to its glyph bottom, in em: half of the
-/// leading (`(LINE_HEIGHT_EM - ~0.84) / 2`). Used to convert the centred
-/// stack's box geometry into where the digits actually stop.
-const GLYPH_DESCENT_EM: f32 = 0.38;
-/// The flex gap between label and count (`gap_1`).
-const STACK_GAP: f32 = 4.0;
+/// Small rightward nudge (em of the label's font size) so the period label
+/// reads centred on the ball's axis like every other layer.
+///
+/// GPUI centres a text run on its *advance box*, but the two CJK glyphs have
+/// unbalanced ink: 「今」 fills its cell edge to edge while 「日」 leaves real
+/// air on both sides, so the inked bounding box sits ~0.15 em left of the box
+/// centre (measured on a docked-square screenshot: ink centre 1.5 px left of
+/// the shared axis at ~10 px type, while the count, lamp and refresh ring are
+/// all on it). A `padding_left` on a centred flex item shifts its content by
+/// half the padding, hence the doubling at the call site.
+const LABEL_VISUAL_CENTER_NUDGE_EM: f32 = 0.15;
+/// Visible gap (px) between the centred count and each neighbour — the
+/// label+lamp group above, the refresh icon below — as a fraction of the card
+/// side. One shared ratio is what makes those two satellites mirror each other
+/// around the number: the count is the anchor, everything else keeps the same
+/// air off it. As a ratio it breathes on a roomy round ball (~10 px at ~145 px)
+/// and tightens automatically on the smaller docked square (~5 px at ~69 px).
+const COUNT_ICON_GAP_RATIO: f32 = 0.07;
+/// Refresh icon diameter ceiling, as a fraction of the ball — the round value
+/// and the tighter docked-square value (see [`OverlayLayout`]).
+const ICON_CAP_RATIO: f32 = 0.22;
+const ICON_CAP_RATIO_DOCKED: f32 = 0.185;
+/// Largest refresh icon, absolute (px) — the circle the icon is drawn in at
+/// the bigger ball sizes.
+const ICON_DIAMETER_PX: f32 = 22.0;
+/// Line box of the two text rows, in em units of their font size, set
+/// explicitly with `.line_height` instead of inheriting GPUI's roomy 1.6em
+/// default. 1.08em leaves only a thin leading around the 0.84em glyph band,
+/// so "今日" and the count read as one tight pair instead of two rows a
+/// visible 15 px apart. The line box still centres its glyphs, so every
+/// visible edge is derived from [`GLYPH_HEIGHT_EM`] and the leading inset.
+const LINE_HEIGHT_EM: f32 = 1.08;
+/// Visible glyph band height, in em: the ink extent the vertical layout
+/// treats as the element's real height (the line box centres it, leaving
+/// `(LINE_HEIGHT_EM - GLYPH_HEIGHT_EM) / 2` em of leading above and below).
+const GLYPH_HEIGHT_EM: f32 = 0.84;
+
+/// Leading (px) above and below a text row's glyph band inside its line box.
+fn glyph_inset(font_size: f32) -> f32 {
+    (LINE_HEIGHT_EM - GLYPH_HEIGHT_EM) / 2.0 * font_size
+}
 /// Font size used to *probe* a string's width before scaling it to fit. Any
 /// value works (width is proportional to size); 20px keeps rounding small.
 const FIT_PROBE_PX: f32 = 20.0;
@@ -524,22 +596,120 @@ fn text_budget_side(sphere_d: f32) -> f32 {
     sphere_d / std::f32::consts::SQRT_2 * TEXT_BOX_FRACTION
 }
 
-/// Upward shift (px) for the centred label+count stack so the count clears the
-/// refresh icon pinned near the bottom of the ball.
+/// Overlay proportions for one point of the circle ↔ square morph.
 ///
-/// The stack is flex-centred in the ball, and the icon sits at
-/// [`ICON_CY_RATIO`] of the diameter — at zero usage the ball is at
-/// [`MIN_SPHERE`], the count's line box reaches ~0.77 of it, and the two used
-/// to overlap head-on (the icon ring sliced through the bottom of the "0").
-/// The stack is lifted by exactly the overlap, derived from the *fitted* font
-/// sizes, so it stays clear at every usage and ball size. The caller applies
-/// the shift as bottom padding of the centred column (padding moves a centred
-/// child up by half itself, hence the doubling at the call site).
-fn overlay_shift_up(sphere_d: f32, fs: f32, label_fs: f32, icon_d: f32) -> f32 {
-    let stack_h = LINE_HEIGHT_EM * (label_fs + fs) + STACK_GAP;
-    let glyph_bottom = sphere_d / 2.0 + stack_h / 2.0 - GLYPH_DESCENT_EM * fs;
-    let icon_top = sphere_d * ICON_CY_RATIO - icon_d / 2.0;
-    (glyph_bottom + STACK_GAP - icon_top).clamp(0.0, sphere_d * 0.14)
+/// The **count is the anchor**: its glyph band is centred on the card's own
+/// centre, horizontally and vertically. The period label + activity lamp
+/// group sits above it and the refresh button below it, both horizontally
+/// centred on the same axis and both a single shared visible gap away from
+/// the count's glyph band — so the two satellites mirror each other around
+/// the centred number. Every proportion interpolates on the same `morph` as
+/// the card's side and corners, so the layout stays continuous through the
+/// dock transition.
+#[derive(Clone, Copy, Debug)]
+struct OverlayLayout {
+    num_cap: f32,
+    label_cap: f32,
+    icon_ratio: f32,
+    lamp_r_ratio: f32,
+}
+
+impl OverlayLayout {
+    fn for_morph(morph: f32) -> Self {
+        let t = morph.clamp(0.0, 1.0);
+        let mix = |round: f32, docked: f32| round + (docked - round) * t;
+        Self {
+            num_cap: mix(NUM_CAP_RATIO, NUM_CAP_RATIO_DOCKED),
+            label_cap: mix(LABEL_CAP_RATIO, LABEL_CAP_RATIO_DOCKED),
+            icon_ratio: mix(ICON_CAP_RATIO, ICON_CAP_RATIO_DOCKED),
+            lamp_r_ratio: mix(LAMP_R_MAX_RATIO, LAMP_R_MAX_RATIO_DOCKED),
+        }
+    }
+
+    fn icon_diameter(self, card_d: f32) -> f32 {
+        ICON_DIAMETER_PX.min(card_d * self.icon_ratio)
+    }
+
+    fn lamp_radius(self, card_d: f32) -> f32 {
+        LAMP_RADIUS_PX.min(card_d * self.lamp_r_ratio)
+    }
+
+    /// Visible gap between the centred count's glyph band and each neighbour
+    /// (label above, refresh icon below), in px. Sharing one value is what
+    /// makes the label+lamp group and the button symmetric around the number.
+    fn count_side_gap(self, card_d: f32) -> f32 {
+        card_d * COUNT_ICON_GAP_RATIO
+    }
+
+    /// Visible glyph band of the count: a `GLYPH_HEIGHT_EM` em band whose
+    /// centre is the card's own vertical midpoint, so the number is centred
+    /// top to bottom (the label + lamp group and the icon then hang off it).
+    fn count_glyph_top(self, card_d: f32, fs: f32) -> f32 {
+        (card_d - GLYPH_HEIGHT_EM * fs) / 2.0
+    }
+
+    /// Visible glyph bottom of the count, px from the card's top.
+    fn count_glyph_bottom(self, card_d: f32, fs: f32) -> f32 {
+        (card_d + GLYPH_HEIGHT_EM * fs) / 2.0
+    }
+
+    /// Top of the count's line box, px from the card's top.
+    fn count_box_top(self, card_d: f32, fs: f32) -> f32 {
+        self.count_glyph_top(card_d, fs) - glyph_inset(fs)
+    }
+
+    /// Flex gap between the label's and the count's line boxes: the visible
+    /// [`count_side_gap`](Self::count_side_gap) minus the leading each line
+    /// box keeps around its glyphs (see [`glyph_inset`]).
+    fn stack_gap(self, card_d: f32, fs: f32, label_fs: f32) -> f32 {
+        (self.count_side_gap(card_d) - glyph_inset(label_fs) - glyph_inset(fs)).max(0.0)
+    }
+
+    /// Visible gap between the label's glyph bottom and the count's glyph top.
+    #[cfg(test)]
+    fn label_count_gap(self, card_d: f32, fs: f32, label_fs: f32) -> f32 {
+        glyph_inset(label_fs) + glyph_inset(fs) + self.stack_gap(card_d, fs, label_fs)
+    }
+
+    /// Visible gap between the count's glyph bottom and the refresh icon's top.
+    #[cfg(test)]
+    fn count_icon_gap(self, card_d: f32) -> f32 {
+        self.count_side_gap(card_d)
+    }
+
+    /// Top of the label's line box, px from the card's top: derived backwards
+    /// from the centred count so the visible gap above the number matches the
+    /// one below it.
+    fn label_box_top(self, card_d: f32, fs: f32, label_fs: f32) -> f32 {
+        self.count_box_top(card_d, fs)
+            - self.stack_gap(card_d, fs, label_fs)
+            - LINE_HEIGHT_EM * label_fs
+    }
+
+    /// Visible glyph top of the label, px from the card's top.
+    fn label_glyph_top(self, card_d: f32, fs: f32, label_fs: f32) -> f32 {
+        self.label_box_top(card_d, fs, label_fs) + glyph_inset(label_fs)
+    }
+
+    /// Visible glyph bottom of the label, px from the card's top.
+    #[cfg(test)]
+    fn label_glyph_bottom(self, card_d: f32, fs: f32, label_fs: f32) -> f32 {
+        self.label_glyph_top(card_d, fs, label_fs) + GLYPH_HEIGHT_EM * label_fs
+    }
+
+    /// Vertical centre of the lamp, as a fraction of the card diameter: a
+    /// fixed [`LAMP_LABEL_GAP_PX`] above the label's glyph top, so the lamp
+    /// travels as part of the label+lamp group.
+    fn lamp_cy(self, card_d: f32, fs: f32, label_fs: f32) -> f32 {
+        let lamp_r = self.lamp_radius(card_d);
+        (self.label_glyph_top(card_d, fs, label_fs) - LAMP_LABEL_GAP_PX - lamp_r) / card_d
+    }
+
+    /// Top of the refresh icon, px from the card's top: the shared side gap
+    /// below the count's glyph bottom.
+    fn icon_top(self, card_d: f32, fs: f32) -> f32 {
+        self.count_glyph_bottom(card_d, fs) + self.count_side_gap(card_d)
+    }
 }
 
 /// Conservative width estimate for `text` in font-size units (em), used when the
@@ -683,6 +853,12 @@ pub struct FloatingView {
     /// app's `scan_status` so the refresh icon spins while any scan runs (the
     /// ball's own refresh button routes through the very same scan path).
     refreshing: bool,
+    /// Instant of the most recent provider data-file write (a Watch event),
+    /// pushed in from `TokenMonitorApp`. `None` = no agent activity observed
+    /// yet. The lamp is red while `now - last < AGENT_BUSY_AFTER`, green
+    /// otherwise; the deadline is evaluated in `render`, so the existing
+    /// 800 ms heartbeat drives the red → green fall-back for free.
+    last_agent_activity: Option<Instant>,
     /// Whether the ball is docked against a screen edge — the form it is
     /// *aiming* at. [`Self::morph`] is the animated progress toward it.
     docked: bool,
@@ -782,6 +958,7 @@ impl FloatingView {
             time_tab: TimeTab::default(),
             hovered: false,
             refreshing: false,
+            last_agent_activity: None,
             docked: false,
             edge: None,
             morph: 0.0,
@@ -812,6 +989,22 @@ impl FloatingView {
     /// Show or hide the in-flight refresh spinner on the refresh icon.
     pub fn set_refreshing(&mut self, refreshing: bool) {
         self.refreshing = refreshing;
+    }
+
+    /// Record a provider data-file write (a `CollectorEvent::Watch`) as evidence
+    /// that an agent is running. The app notifies the ball right after this
+    /// call, so the lamp repaints red on the same event.
+    pub fn note_agent_activity(&mut self, at: Instant) {
+        self.last_agent_activity = Some(at);
+    }
+
+    /// Red while a provider wrote data within [`AGENT_BUSY_AFTER`], green once
+    /// that window lapses. Pure function of the stored instant + `now`, which
+    /// is what makes the fall-back a non-event: the heartbeat repaints, this
+    /// returns false, the ball goes green.
+    fn agent_busy(&self, now: Instant) -> bool {
+        self.last_agent_activity
+            .is_some_and(|last| now.saturating_duration_since(last) < AGENT_BUSY_AFTER)
     }
 
     /// Dock the ball into its square form against `edge`, or release it back
@@ -973,7 +1166,18 @@ impl Render for FloatingView {
         // is the first one that knows its own timestamp.
         self.advance_morph(window);
         let me = cx.entity();
+        // The sphere keeps the user's theme accent — only the small corner dot
+        // reports agent activity. All the shading below is derived from this
+        // theme colour as before.
         let accent = cx.theme().primary;
+
+        // Lamp colour is a fixed semantic (red = busy, green = idle), never a
+        // theme colour, so it reads identically in every theme.
+        let lamp_color = if self.agent_busy(Instant::now()) {
+            hsla_from_hex(AGENT_BUSY_HEX)
+        } else {
+            hsla_from_hex(AGENT_IDLE_HEX)
+        };
 
         // Shading colors derived from the theme accent.
         let lighter = Hsla {
@@ -991,6 +1195,7 @@ impl Render for FloatingView {
         let morph = self.morph.clamp(0.0, 1.0);
         let card_d = card_side_for(self.sphere_diameter(), morph);
         let corner_ratio = corner_ratio_for(morph);
+        let layout = OverlayLayout::for_morph(morph);
 
         // **The window is fixed — no `SetWindowPos` of any kind runs for
         // layout.** Not a resize, not an envelope pin, not an origin
@@ -1116,12 +1321,12 @@ impl Render for FloatingView {
             window,
             &tokens,
             budget,
-            card_d * NUM_CAP_RATIO,
+            card_d * layout.num_cap,
             FontWeight::SEMIBOLD,
         );
         // The label is capped against the *fitted* number (see `LABEL_OF_NUM`),
         // so the count stays the dominant line however long it grows.
-        let label_cap = (fs * LABEL_OF_NUM).min(card_d * LABEL_CAP_RATIO);
+        let label_cap = (fs * LABEL_OF_NUM).min(card_d * layout.label_cap);
         let label_fs = Self::fitted_size(
             &mut self.label_fit,
             window,
@@ -1237,65 +1442,99 @@ impl Render for FloatingView {
                 .border_color(WHITE.opacity(RIM_ALPHA)),
         );
 
+        // --- 1.6 Activity lamp: a small fixed red / green dot in the ball's
+        // bottom-centre, on the same row as the refresh icon (shifted left).
+        // Kept separate from the sphere so the theme accent
+        // is never overridden — only this dot carries the busy/idle semantic.
+        // No hard border (a white ring read as a toggle button): a soft halo of
+        // the lamp's own colour lifts it off any theme colour instead. Two
+        // concentric shadows — a tight bright one and a wide faint one — give
+        // the point a lit, recessed glow rather than a sticker look.
+        {
+            let lamp_r = layout.lamp_radius(card_d);
+            let lamp_d = lamp_r * 2.0;
+            let lamp_cx = card_left + card_d * LAMP_CX_RATIO;
+            let lamp_cy = card_top + card_d * layout.lamp_cy(card_d, fs, label_fs);
+            root = root.child(
+                div()
+                    .id("agent-lamp")
+                    .absolute()
+                    .top(px(lamp_cy - lamp_r))
+                    .left(px(lamp_cx - lamp_r))
+                    .w(px(lamp_d))
+                    .h(px(lamp_d))
+                    .rounded_full()
+                    .bg(lamp_color)
+                    .shadow(vec![
+                        BoxShadow::new(px(0.), px(0.), lamp_color.opacity(0.85))
+                            .blur_radius(px(lamp_d * 0.5)),
+                        BoxShadow::new(px(0.), px(0.), lamp_color.opacity(0.3))
+                            .blur_radius(px(lamp_d * 1.0)),
+                    ]),
+            );
+        }
+
         // --- 2. The overlaid period label + token count, centred in the same box
         // as the ball. A flex row would fight the absolute layers, so this is one
         // absolutely positioned column sized to the ball. It is also a drag
         // handle so the centre of the ball (under the text) is grabbable, not
         // just the rim.
-        // --- hit zone for the refresh icon, pinned to the lower-centre of the
-        // ball just below the token count. Purely visual here; the actual click
+        // --- hit zone for the refresh icon, pinned to the lower-LEFT of the
+        // ball just below the token count (bottom-centre is the lamp's row).
+        // Purely visual here; the actual click
         // is routed by the Win32 subclass (`ball_drag_subclass`) from this rect
         // to `TrayCommand::Refresh`. The rect is in the window's logical px so
         // the subclass can map the screen-px press into the same space.
         // Shrunk on a deliberately tiny window, where a full-size icon would
         // not fit between the count and the bottom rim.
-        let icon_d: f32 = 22.0_f32.min(card_d * 0.22);
+        let icon_d: f32 = layout.icon_diameter(card_d);
         let icon_cx = card_left + card_d / 2.0;
-        let icon_cy = card_top + card_d * ICON_CY_RATIO;
+        let icon_t = card_top + layout.icon_top(card_d, fs);
         let icon_l = icon_cx - icon_d / 2.0;
-        let icon_t = icon_cy - icon_d / 2.0;
-        // Lift the label+count stack so the count's glyphs stop above the icon
-        // (see `overlay_shift_up`): at the minimum ball the centred stack used
-        // to run straight into the icon ring.
-        let overlay_up = overlay_shift_up(card_d, fs, label_fs, icon_d);
         set_floating_refresh_hit(Some((icon_l, icon_t, icon_l + icon_d, icon_t + icon_d)));
 
+        // The label+count column is positioned so the count's glyph band is
+        // centred on the card's own centre: the label rides above it at the
+        // shared neighbour gap, and the icon below mirrors that gap (see
+        // `OverlayLayout::label_box_top` / `icon_top`). The explicit line
+        // heights keep both rows tight.
         root = root.child(
             div()
                 .absolute()
-                .top(ball_y)
-                .left(ball_x)
+                .top(px(card_top + layout.label_box_top(card_d, fs, label_fs)))
+                .left(px(card_left))
                 .w(px(card_d))
-                .h(px(card_d))
                 .flex()
                 .flex_col()
                 .items_center()
-                .justify_center()
-                // Shift the stack up by `2 * overlay_up` so that a centred
-                // layout lands `overlay_up` higher — clearing the refresh icon
-                // below (see `overlay_shift_up`).
-                .pb(px(2.0 * overlay_up))
-                .gap_1()
+                .gap(px(layout.stack_gap(card_d, fs, label_fs)))
                 .child(
                     // The scope the number was aggregated over. Dimmer and
                     // smaller than the count, but always present: the ball is
                     // driven by the dashboard's active tab, so the same digits
                     // can mean "today" or "this year".
+                    //
+                    // `pl` carries the ink-centring nudge (see
+                    // [`LABEL_VISUAL_CENTER_NUDGE_EM`]): padding-left moves a
+                    // centred item's content right by half its value.
                     div()
                         .text_color(WHITE.opacity(0.72))
                         .text_size(px(label_fs))
+                        .line_height(px(LINE_HEIGHT_EM * label_fs))
+                        .pl(px(2.0 * LABEL_VISUAL_CENTER_NUDGE_EM * label_fs))
                         .child(period),
                 )
                 .child(
                     div()
                         .text_color(WHITE)
                         .text_size(px(fs))
+                        .line_height(px(LINE_HEIGHT_EM * fs))
                         .font_semibold()
                         .child(tokens),
                 ),
         );
 
-        // --- 1.5 Refresh icon: a small button pinned to the lower-centre of the
+        // --- 1.5 Refresh icon: a small button pinned to the lower-left of the
         // ball, just **below the token count**. It is **purely visual here** — the
         // click is handled by the ball's Win32 subclass (`ball_drag_subclass`),
         // which reads the hit-rect we wrote above and routes a press on it to
@@ -1362,6 +1601,50 @@ const WHITE: Hsla = Hsla {
 mod tests {
     use super::*;
     use crate::platform::dock_window_x;
+
+    /// The lamp must be green before any activity and after the busy window
+    /// lapses, and red while a fresh write is inside it. This pins the whole
+    /// red/green semantic without needing a window or a render pass.
+    #[test]
+    fn activity_lamp_is_red_while_busy_and_green_when_idle() {
+        let mut view = FloatingView {
+            hwnd: 0,
+            total_tokens: 0,
+            time_tab: TimeTab::default(),
+            hovered: false,
+            refreshing: false,
+            last_agent_activity: None,
+            docked: false,
+            edge: None,
+            morph: 0.0,
+            animating: false,
+            morph_from: 0.0,
+            morph_target: 0.0,
+            morph_started: None,
+            pending_snap: None,
+            last_verified_client: (WINDOW_SIZE, WINDOW_SIZE),
+            num_fit: None,
+            label_fit: None,
+        };
+        let now = Instant::now();
+        assert!(!view.agent_busy(now), "no activity yet => green");
+
+        view.note_agent_activity(now);
+        assert!(view.agent_busy(now), "fresh write => red");
+        assert!(
+            view.agent_busy(now + AGENT_BUSY_AFTER - Duration::from_secs(1)),
+            "still inside the window => red"
+        );
+        assert!(
+            !view.agent_busy(now + AGENT_BUSY_AFTER),
+            "window lapsed => green (the fall-back)"
+        );
+
+        // A new write re-arms the lamp from green.
+        let later = now + AGENT_BUSY_AFTER + Duration::from_secs(5);
+        view.note_agent_activity(later);
+        assert!(view.agent_busy(later), "new write re-arms => red");
+    }
 
     /// Ball diameters spanning the whole documented range, hover pop included:
     /// the floor, two mid-ramp sizes, the ceiling, and the ceiling popped. The
@@ -1676,17 +1959,32 @@ mod tests {
     #[test]
     fn two_line_stack_fits_vertically() {
         for ball in BALLS {
-            // The docked card is the tightest case: smaller than the ball it came
-            // from, with the same two lines to carry.
+            // The docked card is the tightest case: the square is smaller than
+            // the ball it came from, with the same two lines to carry.
             let sphere = card_side_for(ball, 1.0);
-            let num = sphere * NUM_CAP_RATIO;
-            let label = (num * LABEL_OF_NUM).min(sphere * LABEL_CAP_RATIO);
-            // Line boxes at ~1.3x the font size, plus the 4px gap of `gap_1`.
-            let height = num * 1.3 + label * 1.3 + 4.0;
+            let layout = OverlayLayout::for_morph(1.0);
+            let num = sphere * layout.num_cap;
+            let label = (num * LABEL_OF_NUM).min(sphere * layout.label_cap);
             let budget = text_budget_side(sphere) * std::f32::consts::SQRT_2;
+            let band_top = layout.label_glyph_top(sphere, num, label);
+            let band_bottom = layout.count_glyph_bottom(sphere, num);
             assert!(
-                height <= budget + 0.01,
-                "the label+count stack is {height}px tall in a {sphere}px ball (budget {budget})"
+                band_bottom - band_top <= budget + 0.01,
+                "the label+count band is {}px tall in a {sphere}px ball (budget {budget})",
+                band_bottom - band_top
+            );
+            // The lamp above the label and the icon below the count must both
+            // stay inside the card with real air around them.
+            let lamp_top = sphere * layout.lamp_cy(sphere, num, label) - layout.lamp_radius(sphere);
+            assert!(
+                lamp_top > 4.0,
+                "the lamp has only {lamp_top}px of air above it in a {sphere}px card"
+            );
+            let icon_bottom = layout.icon_top(sphere, num) + layout.icon_diameter(sphere);
+            assert!(
+                sphere - icon_bottom > 4.0,
+                "the icon has only {}px of air below it in a {sphere}px card",
+                sphere - icon_bottom
             );
         }
     }
@@ -1705,12 +2003,13 @@ mod tests {
         let tokens = format_int_grouped(999_999_999);
         for ball in BALLS {
             let sphere = card_side_for(ball, 1.0);
+            let layout = OverlayLayout::for_morph(1.0);
             let budget = text_budget_side(sphere);
-            let cap = sphere * NUM_CAP_RATIO;
+            let cap = sphere * layout.num_cap;
             let probe = FIT_PROBE_PX.min(cap);
             let fs = fit_size_from_probe(estimated_em(&tokens) * probe, probe, budget, cap);
             assert!(fs > 0.0, "the count vanished in a {sphere}px ball");
-            let label_cap = (fs * LABEL_OF_NUM).min(sphere * LABEL_CAP_RATIO);
+            let label_cap = (fs * LABEL_OF_NUM).min(sphere * layout.label_cap);
             for tab in TimeTab::ALL {
                 let label = tab.label();
                 // Near-square: an estimate below one em per glyph is unsafe.
@@ -1742,11 +2041,17 @@ mod tests {
     /// to the left of that column.
     #[test]
     fn speculars_stay_clear_of_the_label_column() {
-        // Worst case for how high the lifted label can reach: its *glyph* top
-        // at the minimum ball, from the unshifted line top plus the leading,
-        // minus the lift the icon clearance actually applies (see
-        // `count_clears_the_refresh_icon_after_the_shift` for the exact model).
-        let label_glyph_top = 0.125;
+        // Worst case for how high the label can reach: its glyph top as a
+        // fraction of the card, over every form.
+        let mut label_glyph_top = 1.0_f32;
+        for morph in MORPHS {
+            let side = card_side_for(MIN_SPHERE, morph);
+            let layout = OverlayLayout::for_morph(morph);
+            let fs = side * layout.num_cap;
+            let label_fs = (fs * LABEL_OF_NUM).min(side * layout.label_cap);
+            label_glyph_top =
+                label_glyph_top.min(layout.label_glyph_top(side, fs, label_fs) / side);
+        }
         for &(cx, cy, r, _) in SPECULARS.iter() {
             let label_left = 0.5 - LABEL_CAP_RATIO;
             let left_of_column = cx + r <= label_left + 1e-4;
@@ -1760,34 +2065,154 @@ mod tests {
         }
     }
 
-    /// **The "icon ring slices the 0" regression.** At zero usage the ball sits
-    /// at [`MIN_SPHERE`] and the centred count used to run straight into the
-    /// refresh icon pinned at [`ICON_CY_RATIO`]. After the shift the count's
-    /// glyphs must stop a gap above the icon's top edge, at every plausible
-    /// ball size and both text-size extremes (width-fitted long numbers and
-    /// cap-sized short ones).
+    /// **The "icon ring slices the 0" regression, re-anchored on the number.**
+    /// The count's glyph band is centred on the card (both axes), and the
+    /// label+lamp group above / refresh icon below each keep exactly the same
+    /// visible gap off it — so the two satellites mirror each other around a
+    /// vertically centred number.
     #[test]
-    fn count_clears_the_refresh_icon_after_the_shift() {
+    fn count_clears_the_refresh_icon_by_a_fixed_gap() {
         for ball in BALLS {
             for morph in MORPHS {
                 let sphere = card_side_for(ball, morph);
-                for fs in [sphere * NUM_CAP_RATIO, 8.0] {
-                    let label_fs = (fs * LABEL_OF_NUM).min(sphere * LABEL_CAP_RATIO);
-                    let icon_d = 22.0_f32.min(sphere * 0.22);
-                    let up = overlay_shift_up(sphere, fs, label_fs, icon_d);
-                    let stack_h = LINE_HEIGHT_EM * (label_fs + fs) + STACK_GAP;
-                    let glyph_bottom = sphere / 2.0 + stack_h / 2.0 - GLYPH_DESCENT_EM * fs - up;
-                    let icon_top = sphere * ICON_CY_RATIO - icon_d / 2.0;
+                let layout = OverlayLayout::for_morph(morph);
+                for fs in [sphere * layout.num_cap, 8.0] {
+                    let label_fs = (fs * LABEL_OF_NUM).min(sphere * layout.label_cap);
+                    let glyph_top = layout.count_glyph_top(sphere, fs);
+                    let glyph_bottom = layout.count_glyph_bottom(sphere, fs);
                     assert!(
-                        glyph_bottom + STACK_GAP <= icon_top + 0.01,
-                        "count glyph bottom {glyph_bottom} collides with icon top \
-                         {icon_top} (card {sphere}, fs {fs})"
+                        ((glyph_top + glyph_bottom) / 2.0 - sphere / 2.0).abs() < 0.01,
+                        "count not vertically centred: glyph band {glyph_top}..{glyph_bottom} \
+                         in a {sphere}px card (morph {morph}, fs {fs})"
                     );
-                    // The lift must not push the label through the top rim.
-                    let label_top = sphere / 2.0 - stack_h / 2.0 - up;
-                    assert!(label_top >= 0.0, "label lifted past the top rim");
+                    let gap = layout.count_icon_gap(sphere);
+                    let icon_top = layout.icon_top(sphere, fs);
+                    assert!(
+                        (icon_top - glyph_bottom - gap).abs() < 0.01,
+                        "count→icon gap is {}px, not the fixed {}px (card {sphere}, fs {fs})",
+                        icon_top - glyph_bottom,
+                        gap
+                    );
+                    let label_gap = glyph_top - layout.label_glyph_bottom(sphere, fs, label_fs);
+                    assert!(
+                        (label_gap - gap).abs() < 0.01,
+                        "label→count gap {label_gap}px does not mirror the count→icon gap \
+                         {gap}px (card {sphere}, morph {morph}, fs {fs})"
+                    );
+                    assert!(
+                        (layout.label_count_gap(sphere, fs, label_fs) - gap).abs() < 0.01,
+                        "visible label gap differs from the shared side gap"
+                    );
                 }
             }
+        }
+    }
+
+    /// The lamp sits above the text at top-centre; it must stay inside the
+    /// ball and clear both white speculars (whose centres/radii are fractions
+    /// of the ball in 0..1 space, matching `dot_is_inside_disc`).
+    #[test]
+    fn lamp_sits_above_the_text_clear_of_the_speculars() {
+        // Horizontally centred on the ball's axis — a top-mounted status LED,
+        // not a corner trinket. This is the semantic the user asked for.
+        assert!(
+            (LAMP_CX_RATIO - 0.5).abs() < 1e-4,
+            "lamp must sit on the vertical centreline, got cx={LAMP_CX_RATIO}"
+        );
+        // Every form: the smallest card of each morph carries the tightest dot.
+        for morph in MORPHS {
+            let card = card_side_for(MIN_SPHERE, morph);
+            let layout = OverlayLayout::for_morph(morph);
+            let fs = card * layout.num_cap;
+            let label_fs = (fs * LABEL_OF_NUM).min(card * layout.label_cap);
+            let lamp = (LAMP_CX_RATIO, layout.lamp_cy(card, fs, label_fs));
+            let lamp_r_frac = layout.lamp_radius(card) / card;
+            assert!(
+                dot_is_inside_disc(lamp.0, lamp.1, lamp_r_frac),
+                "lamp crosses the ball rim (morph {morph})"
+            );
+            for &(cx, cy, r, _) in &SPECULARS {
+                let gap = ((lamp.0 - cx).powi(2) + (lamp.1 - cy).powi(2)).sqrt();
+                assert!(
+                    gap > r + lamp_r_frac + 0.01,
+                    "lamp collides with specular at ({cx},{cy}): gap {gap} (morph {morph})"
+                );
+            }
+        }
+    }
+
+    /// With the lamp centred on the vertical axis, its bottom edge keeps
+    /// exactly [`LAMP_LABEL_GAP_PX`] above the label's glyph top — otherwise
+    /// the status dot sits on top of "今日". Every form (round ball and docked
+    /// square) uses the same fixed gap; only the surrounding air adapts.
+    #[test]
+    fn centred_lamp_clears_the_label_in_every_form() {
+        for ball in [
+            MIN_SPHERE,
+            (MIN_SPHERE + MAX_SPHERE) / 2.0,
+            MAX_SPHERE,
+            MAX_SPHERE * HOVER_SCALE,
+        ] {
+            for morph in MORPHS {
+                let sphere = card_side_for(ball, morph);
+                let layout = OverlayLayout::for_morph(morph);
+                let fs = sphere * layout.num_cap;
+                let label_fs = (fs * LABEL_OF_NUM).min(sphere * layout.label_cap);
+                let lamp_r = layout.lamp_radius(sphere);
+                let label_glyph_top = layout.label_glyph_top(sphere, fs, label_fs);
+                let lamp_bottom = sphere * layout.lamp_cy(sphere, fs, label_fs) + lamp_r;
+                assert!(
+                    (label_glyph_top - lamp_bottom - LAMP_LABEL_GAP_PX).abs() < 0.01,
+                    "lamp→label gap is {}px, not the tight {}px (card {sphere:.0}, morph {morph})",
+                    label_glyph_top - lamp_bottom,
+                    LAMP_LABEL_GAP_PX
+                );
+                let icon_bottom = layout.icon_top(sphere, fs) + layout.icon_diameter(sphere);
+                assert!(
+                    icon_bottom <= sphere + 0.01,
+                    "icon bottom {icon_bottom:.1} pokes past the card {sphere:.1} \
+                     (morph {morph})"
+                );
+            }
+        }
+    }
+
+    /// **The docked square's "太挤了" complaint.** At the zero-usage floor the
+    /// docked square is ~69 px; the lamp must keep air below it, the count must
+    /// keep air above the icon, and the icon must keep air above the bottom
+    /// edge. Pins real pixel gaps (not just "no overlap") at the tightest form.
+    #[test]
+    fn docked_square_keeps_breathing_room() {
+        let layout = OverlayLayout::for_morph(1.0);
+        for ball in BALLS {
+            let side = card_side_for(ball, 1.0);
+            let fs = side * layout.num_cap;
+            let label_fs = (fs * LABEL_OF_NUM).min(side * layout.label_cap);
+            let lamp_r = layout.lamp_radius(side);
+
+            let lamp_top = side * layout.lamp_cy(side, fs, label_fs) - lamp_r;
+            let lamp_bottom = side * layout.lamp_cy(side, fs, label_fs) + lamp_r;
+            let label_glyph_top = layout.label_glyph_top(side, fs, label_fs);
+            let glyph_bottom = layout.count_glyph_bottom(side, fs);
+            let icon_top = layout.icon_top(side, fs);
+            let icon_bottom = icon_top + layout.icon_diameter(side);
+
+            assert!(lamp_top >= 4.0, "lamp hugs the top rim ({lamp_top}px)");
+            assert!(
+                label_glyph_top - lamp_bottom >= 3.0,
+                "lamp sits on the label: gap {}px (side {side})",
+                label_glyph_top - lamp_bottom
+            );
+            assert!(
+                icon_top - glyph_bottom >= 2.9,
+                "count sits on the icon: gap {}px (side {side})",
+                icon_top - glyph_bottom
+            );
+            assert!(
+                side - icon_bottom >= 4.0,
+                "icon hugs the bottom rim: {}px (side {side})",
+                side - icon_bottom
+            );
         }
     }
 

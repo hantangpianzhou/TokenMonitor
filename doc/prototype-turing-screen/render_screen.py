@@ -13,8 +13,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sqlite3
+import time
 from datetime import datetime, timedelta, timezone
 
 from PIL import Image, ImageDraw, ImageFont
@@ -61,6 +63,17 @@ SCREEN_PALETTES: dict[str, tuple[str, str]] = {
     "rose": ("#FB7185", "#F0ABFC"),
 }
 DEFAULT_THEME = "ocean"
+
+# ---- Agent 活动状态灯 ----
+# 与悬浮球共用同一语义：provider 数据文件写入 = 忙 = 红；60s 无写入 = 闲 = 绿。
+# 固定色不随主题走（红/绿是语义不是配色）；绿取荧光绿 #38ff6b，与悬浮球一致。
+# 亮度随呼吸相位在 BRIGHT_MIN..1.0 起伏（始终亮着，只做明暗，不做通断）。
+AGENT_BUSY_HEX = "#ff423a"
+AGENT_IDLE_HEX = "#38ff6b"
+AGENT_BUSY_AFTER_S = 60
+BREATH_STEPS = 8          # 2s 周期 / 8 档 = 每 250ms 一档
+BREATH_PERIOD_S = 2.0
+BRIGHT_MIN = 0.68
 
 
 def palette_for(theme: str | None) -> tuple[str, str]:
@@ -120,9 +133,53 @@ def load_theme_key(conn) -> str:
     return row[0] if row and row[0] in SCREEN_PALETTES else DEFAULT_THEME
 
 
+def load_agent_state(conn, now_epoch: float | None = None) -> tuple[bool, int]:
+    """读 settings.agent.last_activity（Unix 秒），返回 (忙, 相位档 0..7)。
+
+    Rust 主程序在每次 provider 数据文件写入时落一个墙钟时间戳；这里用「当前
+    时间 - 最后活动 < 60s」判忙，超时自动回落绿色——无需跨进程定时器，屏幕
+    进程每轮读库时自然重判。读不到 / 脏数据一律回退空闲，不让灯因读库失败
+    卡在红色。相位只由时间推导，与 DB 内容无关，保证呼吸是匀速的。
+    """
+    busy = False
+    try:
+        row = conn.execute(
+            "SELECT value FROM settings WHERE key = 'agent.last_activity'").fetchone()
+        if row and row[0]:
+            last = float(row[0]) / 1000.0     # Rust 写的是 Unix 毫秒
+            now_s = now_epoch if now_epoch is not None else time.time()
+            busy = 0.0 <= now_s - last < AGENT_BUSY_AFTER_S
+    except (sqlite3.Error, ValueError, TypeError):
+        busy = False
+    now_s = now_epoch if now_epoch is not None else time.time()
+    phase = int(now_s / BREATH_PERIOD_S * BREATH_STEPS) % BREATH_STEPS
+    return busy, phase
+
+
+def lamp_color(agent_busy: bool, phase: int) -> str:
+    """状态灯颜色：忙=红、闲=荧光绿；忙时按相位做 0.68..1.0 的明暗呼吸。"""
+    base = AGENT_BUSY_HEX if agent_busy else AGENT_IDLE_HEX
+    if not agent_busy:
+        return base                       # 绿灯常亮，稳定即「空闲」
+    # cos 在 phase=0 取 1（最亮）、phase=4 取 -1（最暗），首尾连续无跳变。
+    pulse = (math.cos(2.0 * math.pi * phase / BREATH_STEPS) + 1.0) / 2.0
+    k = BRIGHT_MIN + (1.0 - BRIGHT_MIN) * pulse
+    return _scale_hex(base, k)
+
+
+def _scale_hex(hex_color: str, k: float, toward: str = "#000000") -> str:
+    """把颜色按 k 向 toward 收敛；k=1 原色，k=0 成 toward。"""
+    def ch(s: str, i: int) -> int:
+        return int(s[i:i + 2], 16)
+    return "#" + "".join(
+        f"{round(ch(toward, i) + (ch(hex_color, i) - ch(toward, i)) * k):02x}"
+        for i in (1, 3, 5))
+
+
 def load_from_db(db_path: str) -> dict:
     conn = sqlite3.connect("file:" + db_path + "?mode=ro", uri=True)
     theme = load_theme_key(conn)
+    agent_busy, lamp_phase = load_agent_state(conn)
     now = datetime.now(TZ8)
     day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
     start = (day_start.astimezone(timezone.utc)).isoformat()
@@ -172,16 +229,20 @@ def load_from_db(db_path: str) -> dict:
         "providers": providers, "updated": now.strftime("%H:%M"),
         "date": now.strftime("%Y-%m-%d"),
         "theme": theme,
+        "agent_busy": agent_busy,
+        "lamp_phase": lamp_phase,
         "env": collect_env(),
     }
 
 
-def demo_data() -> dict:
+def demo_data(*, agent_busy: bool = True, lamp_phase: int = 0) -> dict:
     return {
         "tokens": 1_437_931, "records": 17, "last_activity": "22:41",
         "providers": [("WorkBuddy", 1_437_931)],
         "updated": "22:42", "date": "2026-11-15",
         "theme": DEFAULT_THEME,
+        "agent_busy": agent_busy,
+        "lamp_phase": lamp_phase,
         "env": {"clock": "22:42"},
     }
 
@@ -265,7 +326,15 @@ def render(data: dict, portrait: bool = False) -> Image.Image:
     d.rectangle((0, 41, w, 42), fill=BORDER)
     d.rounded_rectangle((M - 2, 13, M + 6, 29), radius=2, fill=accent2)
     d.text((M + 14, 11), "TOKEN MONITOR", font=font(15, True), fill=TEXT)
-    d.ellipse((w - 98, 19, w - 92, 25), fill=accent2)
+    # 状态灯：忙=红、闲=荧光绿，占日期左侧的独立位置，不复用主题辅色。
+    # 先画一圈低亮度同色光晕再画实心点，纯色画面上也有「发光」观感。
+    busy = data.get("agent_busy", False)
+    phase = data.get("lamp_phase", 0)
+    lamp = lamp_color(busy, phase)
+    lc, lr = w - 104, 22                      # 圆心；原 live 点在 w-95
+    d.ellipse((lc - 10, lr - 10, lc + 10, lr + 10),
+              fill=_scale_hex(lamp, 0.32, BG))   # 外圈柔光
+    d.ellipse((lc - 6, lr - 6, lc + 6, lr + 6), fill=lamp)
     d.text((w - M, 13), data["date"], font=font(12), fill=MUTED, anchor="ra")
 
     total_p = sum(p[1] for p in data["providers"]) or 1
@@ -389,12 +458,16 @@ def main() -> None:
         "~/AppData/Roaming/TokenMonitor/tokenmonitor.db"))
     ap.add_argument("--json", help="从 JSON 文件读聚合结果")
     ap.add_argument("--demo", action="store_true")
+    ap.add_argument("--busy", action="store_true", help="demo 下强制状态灯为忙（红）")
+    ap.add_argument("--idle", action="store_true", help="demo 下强制状态灯为闲（绿）")
+    ap.add_argument("--phase", type=int, default=0, help="状态灯呼吸相位 0..7（默认 0）")
     ap.add_argument("--emit-rgb565", action="store_true", help="同时导出 .bin")
     ap.add_argument("--out", default=os.path.dirname(os.path.abspath(__file__)))
     args = ap.parse_args()
 
     if args.demo:
-        data = demo_data()
+        busy = True if args.busy else (False if args.idle else True)
+        data = demo_data(agent_busy=busy, lamp_phase=args.phase % BREATH_STEPS)
     elif args.json:
         with open(args.json, encoding="utf-8") as f:
             data = json.load(f)

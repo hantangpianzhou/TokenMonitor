@@ -139,15 +139,16 @@ fn nav_icon(
 }
 
 /// Manual refresh sitting next to the scan-status text. Re-scans every provider
-/// from its source files on demand, instead of waiting for the next periodic
-/// tick — the same on-demand re-scan the tray's 刷新 item and the floating
-/// ball's refresh icon trigger.
+/// from its source files and fetches the credit snapshot on demand, instead of
+/// waiting for the next periodic tick — the same on-demand refresh the tray's
+/// 刷新 item and the floating ball's refresh icon trigger. Repeated clicks
+/// while a credit fetch is in flight are de-duped by `refresh_credits`.
 fn refresh_button(cx: &mut Context<TokenMonitorApp>) -> Button {
     Button::new("topbar-refresh")
         .ghost()
         .icon(IconName::LoaderCircle)
         .tooltip("刷新")
         .on_click(cx.listener(|app, _, _, cx| {
-            app.trigger_scan(cx);
+            app.manual_refresh(cx);
         }))
 }

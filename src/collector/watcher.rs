@@ -1,7 +1,35 @@
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use async_channel::Sender;
 use notify::{recommended_watcher, Event, EventKind, RecursiveMode, Watcher};
+
+use super::CollectorEvent;
+
+/// Minimum interval between forwarded [`WatchEvent`]s.
+///
+/// One provider write produces a burst of OS events (create, modify, rename,
+/// delete — plus directory metadata). Forwarding each one would repaint the
+/// lamp and spawn a scan per event; a sustained agent run would turn that into
+/// a scan storm. The **leading** event is forwarded immediately so the lamp
+/// turns red at once; further events inside the window are dropped. Continuous
+/// writes therefore re-stamp activity at least once per window (far inside the
+/// 60 s busy deadline), and the last stamp is at most one window before the
+/// agent stops.
+pub const WATCH_THROTTLE: Duration = Duration::from_millis(1000);
+
+/// Whether an event carries useful "agent wrote something" signal. Access
+/// events (our own scans reading the provider files) and path-less rescan
+/// notices would otherwise light the lamp on TokenMonitor's own reads.
+fn is_noise(kind: &EventKind) -> bool {
+    matches!(kind, EventKind::Access(_) | EventKind::Other)
+}
+
+/// Leading-edge throttle shared by every watched directory: allow the first
+/// event, then one per [`WATCH_THROTTLE`] window.
+fn should_forward(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|t| now.saturating_duration_since(t) >= WATCH_THROTTLE)
+}
 
 /// A file-system change under a provider data dir.
 #[derive(Debug, Clone)]
@@ -39,17 +67,118 @@ pub struct FileWatcher {
 
 impl FileWatcher {
     /// Watch every existing directory in `dirs` recursively.
-    pub fn spawn(dirs: &[PathBuf], tx: Sender<WatchEvent>) -> notify::Result<Self> {
+    ///
+    /// A path that is a **file** (some providers, e.g. CodeArts, report their
+    /// SQLite database path as a data root) is watched through its parent
+    /// directory instead of being skipped. Missing paths are ignored, and a
+    /// directory the OS refuses to watch is skipped so one bad provider cannot
+    /// take the whole watcher down.
+    pub fn spawn(dirs: &[PathBuf], tx: Sender<CollectorEvent>) -> notify::Result<Self> {
+        let mut last_emit: Option<Instant> = None;
         let mut watcher = recommended_watcher(move |res: Result<Event, notify::Error>| {
-            if let Ok(event) = res {
-                let _ = tx.try_send(WatchEvent::from(event));
+            let Ok(event) = res else { return };
+            if is_noise(&event.kind) || event.paths.is_empty() {
+                return;
+            }
+            let now = Instant::now();
+            if !should_forward(last_emit, now) {
+                return;
+            }
+            if tx
+                .try_send(CollectorEvent::Watch(WatchEvent::from(event)))
+                .is_ok()
+            {
+                last_emit = Some(now);
             }
         })?;
-        for dir in dirs {
-            if dir.is_dir() {
-                watcher.watch(dir, RecursiveMode::Recursive)?;
+        let mut watched: Vec<PathBuf> = Vec::new();
+        for path in dirs {
+            let dir = if path.is_dir() {
+                path.clone()
+            } else if path.is_file() {
+                match path.parent() {
+                    Some(parent) if parent.is_dir() => parent.to_path_buf(),
+                    _ => continue,
+                }
+            } else {
+                continue;
+            };
+            if watched.contains(&dir) {
+                continue;
             }
+            if let Err(e) = watcher.watch(&dir, RecursiveMode::Recursive) {
+                eprintln!("[TokenMonitor] file watcher: cannot watch {dir:?}: {e}");
+                continue;
+            }
+            watched.push(dir);
         }
         Ok(FileWatcher { _watcher: watcher })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watch_event_keeps_kind_and_first_path() {
+        let path = PathBuf::from("session.jsonl");
+        let event =
+            Event::new(EventKind::Modify(notify::event::ModifyKind::Any)).add_path(path.clone());
+        let mapped = WatchEvent::from(event);
+        assert_eq!(mapped.kind, WatchKind::Modify);
+        assert_eq!(mapped.path, path);
+    }
+
+    #[test]
+    fn access_and_other_events_are_noise() {
+        assert!(is_noise(&EventKind::Access(notify::event::AccessKind::Any)));
+        assert!(is_noise(&EventKind::Other));
+        assert!(!is_noise(&EventKind::Modify(
+            notify::event::ModifyKind::Any
+        )));
+        assert!(!is_noise(&EventKind::Create(
+            notify::event::CreateKind::Any
+        )));
+    }
+
+    #[test]
+    fn throttle_forwards_the_leading_edge_only() {
+        let t0 = Instant::now();
+        assert!(should_forward(None, t0));
+        assert!(!should_forward(Some(t0), t0));
+        assert!(!should_forward(
+            Some(t0),
+            t0 + WATCH_THROTTLE - Duration::from_millis(1)
+        ));
+        assert!(should_forward(Some(t0), t0 + WATCH_THROTTLE));
+    }
+
+    /// The watcher must actually deliver a provider write as a `WatchEvent` —
+    /// the regression behind the lamp never turning red (`FileWatcher::spawn`
+    /// existed but was never started by the app).
+    #[test]
+    fn file_watcher_forwards_a_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, rx) = async_channel::unbounded();
+        let _watcher = FileWatcher::spawn(&[dir.path().to_path_buf()], tx).expect("spawn watcher");
+        // Give the OS watch registration a moment before the write.
+        std::thread::sleep(Duration::from_millis(250));
+        std::fs::write(dir.path().join("session.jsonl"), b"{\"x\":1}").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut got: Option<WatchEvent> = None;
+        while Instant::now() < deadline {
+            if let Ok(CollectorEvent::Watch(ev)) = rx.try_recv() {
+                got = Some(ev);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let ev = got.expect("the write was not forwarded as a WatchEvent");
+        assert!(
+            ev.path.ends_with("session.jsonl"),
+            "unexpected watched path: {:?}",
+            ev.path
+        );
     }
 }

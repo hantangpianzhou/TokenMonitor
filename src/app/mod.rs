@@ -2,6 +2,8 @@
 
 pub mod actions;
 pub mod app;
+pub mod credentials_window;
+pub mod credit_check;
 pub mod screen_push;
 pub mod state;
 pub mod trae_ingest;
@@ -15,13 +17,39 @@ pub use state::{
     ReportSnapshot, ReportState, ScanStatus, TimeTab, ViewSnapshot,
 };
 
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
 use async_channel::unbounded;
-use gpui::{px, size, App, AppContext, WindowBounds, WindowOptions};
+use gpui::{px, size, App, AppContext, SharedString, WindowBounds, WindowOptions};
 use gpui_component::Root;
 
 use crate::app::actions::ToggleFloatingWindow;
+
+/// App asset source: gpui-component's built-in icons plus our own SVGs.
+///
+/// `SettingPage::icon` takes an `Icon`, which resolves its path through the
+/// GPUI asset source. Our credits icon therefore has to live here rather than
+/// being rendered via `Svg::data` (which only works for arbitrary elements).
+struct AppAssets;
+
+impl gpui::AssetSource for AppAssets {
+    fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
+        if path == "icons/credits.svg" {
+            return Ok(Some(Cow::Borrowed(include_bytes!(
+                "../../assets/icons/credits.svg"
+            ))));
+        }
+        gpui_component_assets::Assets.load(path)
+    }
+
+    fn list(&self, path: &str) -> anyhow::Result<Vec<SharedString>> {
+        let mut paths = gpui_component_assets::Assets.list(path)?;
+        if path.is_empty() || path == "icons" {
+            paths.push(SharedString::from("icons/credits.svg"));
+        }
+        Ok(paths)
+    }
+}
 
 /// GPUI bootstrap: init components, open the main window, run the app.
 pub fn run() -> anyhow::Result<()> {
@@ -32,7 +60,7 @@ pub fn run() -> anyhow::Result<()> {
         crate::platform::activate_running_instance();
         return Ok(());
     }
-    let application = gpui_platform::application().with_assets(gpui_component_assets::Assets);
+    let application = gpui_platform::application().with_assets(AppAssets);
     application.run(move |cx: &mut App| {
         gpui_component::init(cx);
         // The settings/search/select widgets pull their placeholder and tooltip
@@ -66,20 +94,19 @@ pub fn run() -> anyhow::Result<()> {
                             cx.update(|app| app.dispatch_action(&ToggleFloatingWindow))
                         }
                         // Refresh: re-scan every provider from its source files
-                        // right now, instead of waiting for the next periodic
-                        // tick. Works even when the main window is hidden — the
-                        // scan runs in the app's collector thread and the result
-                        // flows back through the same collector-event path that
-                        // refreshes the dashboard and the floating ball.
-                        // Refresh: re-scan every provider from its source files
-                        // right now, instead of waiting for the next periodic
-                        // tick. Works even when the main window is hidden — the
-                        // scan runs in the collector thread and the result flows
-                        // back through the same collector-event path that
-                        // refreshes the dashboard and the floating ball.
+                        // and fetch the credit snapshot right now, instead of
+                        // waiting for the next periodic / hourly tick. Works
+                        // even when the main window is hidden — the scan runs in
+                        // the app's collector thread and the result flows back
+                        // through the same collector-event path that refreshes
+                        // the dashboard and the floating ball. Repeated clicks
+                        // are de-duped by `refresh_credits` while a fetch is in
+                        // flight.
                         crate::platform::TrayCommand::Refresh => {
-                            if let Some(collector) = crate::app::app::COLLECTOR.get() {
-                                let _ = collector.scan_async();
+                            if let Some(app) =
+                                crate::app::app::APP_WEAK.get().and_then(|w| w.upgrade())
+                            {
+                                let _ = app.update(cx, |app, cx| app.manual_refresh(cx));
                             }
                         }
                         // The ball was dropped: `Some(edge)` = it landed against
@@ -95,6 +122,12 @@ pub fn run() -> anyhow::Result<()> {
                         // "last window closed" auto-quit never fires while it is
                         // up — the ball would stay on screen (and the process
                         // alive, with its tray icon already removed) after 退出.
+                        // Open the standalone credentials window. Same target
+                        // as the top-bar 凭据 button; `ensure` reuses the
+                        // existing window instead of stacking a second one.
+                        crate::platform::TrayCommand::Credentials => {
+                            cx.update(|cx| crate::app::app::ensure_credentials_window(cx))
+                        }
                         crate::platform::TrayCommand::Quit => cx.update(|app| app.quit()),
                     }
                 }

@@ -2,10 +2,13 @@
 
 pub mod scanner;
 pub mod scheduler;
+pub mod teleagent_local;
 pub mod watcher;
+pub mod workbuddy_cdp;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use async_channel::{unbounded, Receiver, Sender};
@@ -35,11 +38,36 @@ const FLOATING_WINDOW_KEY: &str = "floating.window.visible";
 /// Settings key for whether the Turing 3.5" screen push is enabled on scans.
 const SCREEN_PUSH_KEY: &str = "screen.push.enabled";
 
+/// Settings key for the last observed agent activity, as Unix epoch millis.
+/// The floating ball judges busy/idle from an in-process `Instant`; the small
+/// screen process is separate and instead reads this persisted stamp on each
+/// DB load, so an agent that stops writing falls back to green without any
+/// cross-process timer. Shared 60s deadline lives on both consumers.
+const AGENT_ACTIVITY_KEY: &str = "agent.last_activity";
+
 /// Settings key for the small screen's orientation (a `ScreenOrientation` key).
 const SCREEN_ORIENTATION_KEY: &str = "screen.orientation";
 
 /// Settings key for whether the small screen picture is turned 180°.
 const SCREEN_FLIP_KEY: &str = "screen.flip180";
+
+/// Settings keys for the TeleAgent credit-balance credentials.
+///
+/// Stored as plain text by design (the user opted for local plaintext over
+/// DPAPI): the token is only ever sent to TeleAgent's own backend from this
+/// machine, never to a third party. Keeping it in `settings` means it survives
+/// restarts without extra OS-specific encryption plumbing.
+const TELEAGENT_TOKEN_KEY: &str = "credits.teleagent.token";
+const TELEAGENT_USERID_KEY: &str = "credits.teleagent.userid";
+
+/// Settings key for the WorkBuddy web-session cookie. Stored as plain text by
+/// the same explicit local-only decision as the TeleAgent token; the cookie is
+/// sent only to `www.workbuddy.cn` from this machine.
+const WORKBUDDY_COOKIE_KEY: &str = "credits.workbuddy.cookie";
+
+/// Settings key for the Trae CN web-session cookie. Same local-plaintext
+/// decision; the cookie is sent only to `api.trae.cn` from this machine.
+const TRAE_COOKIE_KEY: &str = "credits.trae.cookie";
 
 /// Settings key + current value for the CodeBuddy fingerprint scheme. Bumping
 /// the value triggers a one-time rebuild of CodeBuddy rows so they land with the
@@ -159,6 +187,33 @@ impl Collector {
         self.rx.clone()
     }
 
+    /// Data roots reported by every provider, for the file watcher. Provider
+    /// errors are ignored here — a provider with no data directory simply has
+    /// nothing to watch.
+    pub fn watch_roots(&self) -> Vec<PathBuf> {
+        let mut roots: Vec<PathBuf> = Vec::new();
+        for source in self.sources().iter() {
+            if let Ok(paths) = source.data_dirs() {
+                for path in paths {
+                    if !roots.contains(&path) {
+                        roots.push(path);
+                    }
+                }
+            }
+        }
+        roots
+    }
+
+    /// Start watching every provider data root for writes. Changes arrive on
+    /// the collector's event channel as [`CollectorEvent::Watch`]. The caller
+    /// must keep the returned guard alive; dropping it stops watching.
+    pub fn start_watcher(&self) -> Result<watcher::FileWatcher> {
+        Ok(watcher::FileWatcher::spawn(
+            &self.watch_roots(),
+            self.tx.clone(),
+        )?)
+    }
+
     pub fn db(&self) -> Arc<Mutex<Connection>> {
         self.db.clone()
     }
@@ -220,6 +275,22 @@ impl Collector {
     pub fn set_theme_color(&self, color: ThemeColor) -> Result<()> {
         let conn = self.db.lock().expect("db lock poisoned");
         SettingsRepo::new(&conn).set(THEME_COLOR_KEY, color.key())
+    }
+
+    /// Stamp "an agent just wrote usage data" as Unix epoch millis.
+    ///
+    /// The small-screen pusher is a separate process; it reads this key on each
+    /// `load_from_db` and judges busy/idle from a 60 s deadline, so no timer or
+    /// cross-process channel beyond the refresh trigger is needed. `now` is
+    /// passed in by the caller (which already grabbed an `Instant`) to keep the
+    /// wall-clock stamp and the ball's in-process stamp from one moment.
+    pub fn note_agent_activity(&self) -> Result<()> {
+        let millis = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let conn = self.db.lock().expect("db lock poisoned");
+        SettingsRepo::new(&conn).set(AGENT_ACTIVITY_KEY, &millis.to_string())
     }
 
     /// Whether the floating usage ball should be shown (defaults to `true`).
@@ -311,5 +382,140 @@ impl Collector {
             Some(version) => repo.set(SKIPPED_UPDATE_VERSION_KEY, version),
             None => repo.remove(SKIPPED_UPDATE_VERSION_KEY),
         }
+    }
+
+    /// TeleAgent credentials (x-token + numeric userid) as last entered by the
+    /// user. Empty strings mean "not configured".
+    pub fn teleagent_credentials(&self) -> (String, String) {
+        let conn = self.db.lock().expect("db lock poisoned");
+        let repo = SettingsRepo::new(&conn);
+        let token = repo
+            .get(TELEAGENT_TOKEN_KEY)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let userid = repo
+            .get(TELEAGENT_USERID_KEY)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        (token, userid)
+    }
+
+    /// Persist TeleAgent credentials. Empty strings clear the stored values.
+    pub fn set_teleagent_credentials(&self, token: &str, userid: &str) -> Result<()> {
+        let conn = self.db.lock().expect("db lock poisoned");
+        let repo = SettingsRepo::new(&conn);
+        if token.trim().is_empty() {
+            repo.remove(TELEAGENT_TOKEN_KEY)?;
+        } else {
+            repo.set(TELEAGENT_TOKEN_KEY, token.trim())?;
+        }
+        if userid.trim().is_empty() {
+            repo.remove(TELEAGENT_USERID_KEY)?;
+        } else {
+            repo.set(TELEAGENT_USERID_KEY, userid.trim())?;
+        }
+        Ok(())
+    }
+
+    /// Return the locally stored WorkBuddy cookie (empty when not configured).
+    pub fn workbuddy_cookie(&self) -> String {
+        let conn = self.db.lock().expect("db lock poisoned");
+        SettingsRepo::new(&conn)
+            .get(WORKBUDDY_COOKIE_KEY)
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    }
+
+    /// Persist the WorkBuddy cookie. An empty value clears the stored key.
+    pub fn set_workbuddy_cookie(&self, cookie: &str) -> Result<()> {
+        let conn = self.db.lock().expect("db lock poisoned");
+        let repo = SettingsRepo::new(&conn);
+        let value = cookie.trim();
+        if value.is_empty() {
+            repo.remove(WORKBUDDY_COOKIE_KEY)?;
+        } else {
+            repo.set(WORKBUDDY_COOKIE_KEY, value)?;
+        }
+        Ok(())
+    }
+
+    /// Return the locally stored Trae CN cookie (empty when not configured).
+    pub fn trae_cookie(&self) -> String {
+        let conn = self.db.lock().expect("db lock poisoned");
+        SettingsRepo::new(&conn)
+            .get(TRAE_COOKIE_KEY)
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    }
+
+    /// Persist the Trae CN cookie. An empty value clears the stored key.
+    pub fn set_trae_cookie(&self, cookie: &str) -> Result<()> {
+        let conn = self.db.lock().expect("db lock poisoned");
+        let repo = SettingsRepo::new(&conn);
+        let value = cookie.trim();
+        if value.is_empty() {
+            repo.remove(TRAE_COOKIE_KEY)?;
+        } else {
+            repo.set(TRAE_COOKIE_KEY, value)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn collector() -> Collector {
+        let dir = tempfile::tempdir().unwrap();
+        // Keep the tempdir alive for the test's lifetime by leaking it; the
+        // Collector opens its DB inside it and must outlive the directory path.
+        let path = dir.keep();
+        Collector::open(&path.join("test.db")).unwrap()
+    }
+
+    #[test]
+    fn teleagent_credentials_round_trip_and_clear() {
+        let c = collector();
+        assert_eq!(c.teleagent_credentials(), ("".into(), "".into()));
+
+        c.set_teleagent_credentials("  token-value  ", "  12345  ")
+            .unwrap();
+        assert_eq!(
+            c.teleagent_credentials(),
+            ("token-value".into(), "12345".into())
+        );
+
+        // Empty values remove the keys rather than storing blank strings.
+        c.set_teleagent_credentials("", "").unwrap();
+        assert_eq!(c.teleagent_credentials(), ("".into(), "".into()));
+    }
+
+    #[test]
+    fn workbuddy_cookie_round_trip_and_clear() {
+        let c = collector();
+        assert_eq!(c.workbuddy_cookie(), "");
+
+        c.set_workbuddy_cookie("  session=abc; other=1  ").unwrap();
+        assert_eq!(c.workbuddy_cookie(), "session=abc; other=1");
+
+        c.set_workbuddy_cookie("").unwrap();
+        assert_eq!(c.workbuddy_cookie(), "");
+    }
+
+    #[test]
+    fn trae_cookie_round_trip_and_clear() {
+        let c = collector();
+        assert_eq!(c.trae_cookie(), "");
+
+        c.set_trae_cookie("  session=abc; other=1  ").unwrap();
+        assert_eq!(c.trae_cookie(), "session=abc; other=1");
+
+        c.set_trae_cookie("").unwrap();
+        assert_eq!(c.trae_cookie(), "");
     }
 }

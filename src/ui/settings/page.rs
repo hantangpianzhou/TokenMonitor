@@ -99,7 +99,11 @@ fn settings(
     responsive_settings("tokenmonitor-settings", panel_width)
         .default_selected_index(Default::default())
         .sidebar_style(&sidebar_style)
-        .pages([general_page(weak), about_page(weak)])
+        .pages([
+            general_page(weak),
+            super::credit_page::credit_page(weak),
+            about_page(weak),
+        ])
 }
 
 /// "通用": app-wide behavior settings (autostart, rescan interval).

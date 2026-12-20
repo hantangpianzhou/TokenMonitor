@@ -10,7 +10,7 @@ use gpui_component::{h_flex, v_flex, ActiveTheme, StyledExt};
 
 use crate::app::app::TokenMonitorApp;
 use crate::core::aggregation::SumStats;
-use crate::core::model::Provider;
+use crate::core::model::{CreditLot, Provider};
 use crate::format::{format_cost_usd, format_recent_time, format_tokens_compact};
 use crate::ui::charts::DonutChart;
 
@@ -24,10 +24,21 @@ pub fn provider_card(
     latest: Option<&DateTime<Utc>>,
     models: Option<&Vec<(String, SumStats)>>,
     expanded: bool,
+    credits: &[CreditLot],
     tab_label: &str,
 ) -> AnyElement {
     let p = crate::ui::palette(cx);
     let has_usage = stats.records > 0;
+    let now = Utc::now();
+    let credit_lot = super::credit_section::earliest_for_provider(credits, provider, now);
+    // Built up-front so the header closure can take ownership without borrowing
+    // the palette, which the rest of the card still uses.
+    let credit_line: Option<AnyElement> = credit_lot.map(|lot| {
+        div()
+            .ml_2()
+            .child(super::credit_section::provider_credits_line(lot, now, &p))
+            .into_any_element()
+    });
 
     v_flex()
         .w_full()
@@ -37,11 +48,13 @@ pub fn provider_card(
         .border_1()
         .border_color(p.border)
         .bg(p.card)
-        // Header: provider name + record-count badge.
+        // Header: provider name on the left, then (right-aligned) the soonest
+        // credit expiry and the record-count badge.
         .child(
             h_flex()
                 .items_center()
                 .justify_between()
+                .gap_3()
                 .child(
                     h_flex()
                         .items_center()
@@ -53,7 +66,8 @@ pub fn provider_card(
                                 .font_semibold()
                                 .text_color(p.foreground)
                                 .child(provider.display_name()),
-                        ),
+                        )
+                        .when_some(credit_line, |this, line| this.child(line)),
                 )
                 .when(has_usage, |this| {
                     this.child(
@@ -225,6 +239,7 @@ fn cache_hit_ring(
     };
 
     h_flex()
+        .flex_shrink_0()
         .gap_2()
         .items_center()
         .child(
