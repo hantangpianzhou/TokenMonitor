@@ -8,6 +8,7 @@ pub mod screen_push;
 pub mod state;
 pub mod trae_ingest;
 pub mod update_check;
+mod view_compute;
 pub mod window_state;
 
 pub use actions::Quit;
