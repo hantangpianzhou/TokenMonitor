@@ -7,6 +7,7 @@ pub mod watcher;
 pub mod workbuddy_cdp;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -91,9 +92,43 @@ pub enum CollectorEvent {
 pub struct Collector {
     db_path: PathBuf,
     db: Arc<Mutex<Connection>>,
+    /// Read-only connection for settings getters. WAL lets readers proceed
+    /// while a scan holds the write lock, so these getters never block the
+    /// collector's writers (or each other).
+    read_db: Arc<Mutex<Connection>>,
     tx: Sender<CollectorEvent>,
     rx: Receiver<CollectorEvent>,
     sources: RwLock<Arc<Vec<Box<dyn ProviderSource>>>>,
+    /// Guards against concurrent scans piling up: the scheduler and the file
+    /// watcher can both trigger a scan, and running them back-to-back wastes
+    /// work. While a scan is in flight, later triggers are skipped and instead
+    /// record a pending rescan (see `rescan`).
+    scanning: Arc<AtomicBool>,
+    /// A trigger arrived while a scan held `scanning`; the holder checks this
+    /// between passes and runs once more instead of letting the write wait for
+    /// the scheduler's next tick.
+    rescan: Arc<AtomicBool>,
+}
+
+/// Holds the "a scan is in flight" slot for the lifetime of one scan (or one
+/// background scan thread). Releasing on drop covers early returns, errors,
+/// panics and a failed thread spawn — a manual `store(false)` at the end of a
+/// closure would leak the slot and silently disable every later scan.
+struct ScanGuard(Arc<AtomicBool>);
+
+impl ScanGuard {
+    /// Claim the slot; `None` means another scan already holds it.
+    fn acquire(slot: &Arc<AtomicBool>) -> Option<Self> {
+        slot.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| ScanGuard(slot.clone()))
+    }
+}
+
+impl Drop for ScanGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 impl Collector {
@@ -136,47 +171,91 @@ impl Collector {
         }
         let (tx, rx) = unbounded();
         let sources = Arc::new(build_sources(&default_configs()));
+        // Open a dedicated read-only connection for settings getters so they
+        // never contend with the collector's writers for the DB lock.
+        let read_db = sqlite::open_read(db_path)?;
         Ok(Collector {
             db_path: db_path.to_path_buf(),
             db: Arc::new(Mutex::new(conn)),
+            read_db: Arc::new(Mutex::new(read_db)),
             tx,
             rx,
             sources: RwLock::new(sources),
+            scanning: Arc::new(AtomicBool::new(false)),
+            rescan: Arc::new(AtomicBool::new(false)),
         })
     }
 
     /// Synchronous full scan (blocking); returns per-provider summaries.
+    ///
+    /// Skipped when a scan is already in flight: the scheduler and the file
+    /// watcher can both trigger one, and running them back-to-back piles up
+    /// work on the DB lock. Returns an empty summary so the caller can tell
+    /// the scan was suppressed rather than failed; a suppressed call leaves a
+    /// rescan request that the in-flight scan honours before it finishes.
     pub fn run_scan(&self) -> Result<Vec<ScanSummary>> {
+        let Some(_guard) = ScanGuard::acquire(&self.scanning) else {
+            self.rescan.store(true, Ordering::Release);
+            return Ok(Vec::new());
+        };
         let conn = self.db.lock().expect("db lock poisoned");
         let sources = self.sources.read().expect("sources lock poisoned").clone();
-        scan_all(&conn, &sources)
+        let mut summaries = Vec::new();
+        loop {
+            // Clear before scanning so a trigger that lands mid-pass survives
+            // and gets its own round below.
+            self.rescan.store(false, Ordering::Release);
+            summaries.extend(scan_all(&conn, &sources)?);
+            if !self.rescan.load(Ordering::Acquire) {
+                break;
+            }
+        }
+        Ok(summaries)
     }
 
     /// Kick off a scan on a background thread; results arrive as events.
+    ///
+    /// Skipped when a scan is already in flight (see [`run_scan`]); the call
+    /// records a rescan request so the in-flight scan runs another pass when
+    /// it finishes, instead of waiting for the scheduler's next tick.
     pub fn scan_async(&self) -> Result<()> {
+        let Some(guard) = ScanGuard::acquire(&self.scanning) else {
+            self.rescan.store(true, Ordering::Release);
+            return Ok(());
+        };
         let db = self.db.clone();
         let sources = self.sources.read().expect("sources lock poisoned").clone();
         let tx = self.tx.clone();
+        let rescan = self.rescan.clone();
         std::thread::Builder::new()
             .name("tokenmonitor-scan".into())
             .spawn(move || {
-                for source in sources.iter() {
-                    let provider = source.provider();
-                    let _ = tx.send_blocking(CollectorEvent::ScanStarted { provider });
-                    let result = {
-                        let conn = db.lock().expect("db lock poisoned");
-                        scan_one(&conn, source.as_ref())
-                    };
-                    match result {
-                        Ok(summary) => {
-                            let _ = tx.send_blocking(CollectorEvent::ScanCompleted { summary });
+                // Moving the guard into the thread means a failed spawn (closure
+                // dropped) or a panic mid-scan still releases the slot.
+                let _guard = guard;
+                loop {
+                    rescan.store(false, Ordering::Release);
+                    for source in sources.iter() {
+                        let provider = source.provider();
+                        let _ = tx.send_blocking(CollectorEvent::ScanStarted { provider });
+                        let result = {
+                            let conn = db.lock().expect("db lock poisoned");
+                            scan_one(&conn, source.as_ref())
+                        };
+                        match result {
+                            Ok(summary) => {
+                                let _ = tx.send_blocking(CollectorEvent::ScanCompleted { summary });
+                            }
+                            Err(e) => {
+                                let _ = tx.send_blocking(CollectorEvent::ScanFailed {
+                                    provider,
+                                    error: e.to_string(),
+                                });
+                            }
                         }
-                        Err(e) => {
-                            let _ = tx.send_blocking(CollectorEvent::ScanFailed {
-                                provider,
-                                error: e.to_string(),
-                            });
-                        }
+                    }
+                    if !rescan.load(Ordering::Acquire) {
+                        break;
                     }
                 }
             })?;
@@ -228,7 +307,7 @@ impl Collector {
 
     /// Whether to check for updates on startup (defaults to `true`).
     pub fn check_updates_on_startup(&self) -> bool {
-        let conn = self.db.lock().expect("db lock poisoned");
+        let conn = self.read_db.lock().expect("read db lock poisoned");
         SettingsRepo::new(&conn)
             .get(CHECK_UPDATES_ON_STARTUP_KEY)
             .ok()
@@ -247,7 +326,7 @@ impl Collector {
 
     /// The periodic rescan interval in seconds (defaults to 5 minutes).
     pub fn scan_interval_seconds(&self) -> u64 {
-        let conn = self.db.lock().expect("db lock poisoned");
+        let conn = self.read_db.lock().expect("read db lock poisoned");
         SettingsRepo::new(&conn)
             .get(SCAN_INTERVAL_KEY)
             .ok()
@@ -263,7 +342,7 @@ impl Collector {
 
     /// The app accent theme color (defaults to ocean blue).
     pub fn theme_color(&self) -> ThemeColor {
-        let conn = self.db.lock().expect("db lock poisoned");
+        let conn = self.read_db.lock().expect("read db lock poisoned");
         SettingsRepo::new(&conn)
             .get(THEME_COLOR_KEY)
             .ok()
@@ -295,7 +374,7 @@ impl Collector {
 
     /// Whether the floating usage ball should be shown (defaults to `true`).
     pub fn floating_window_visible(&self) -> bool {
-        let conn = self.db.lock().expect("db lock poisoned");
+        let conn = self.read_db.lock().expect("read db lock poisoned");
         SettingsRepo::new(&conn)
             .get(FLOATING_WINDOW_KEY)
             .ok()
@@ -312,7 +391,7 @@ impl Collector {
     /// Whether pushing token usage to the Turing 3.5" screen after each scan is
     /// enabled (defaults to `false` — the screen is optional hardware).
     pub fn screen_push_enabled(&self) -> bool {
-        let conn = self.db.lock().expect("db lock poisoned");
+        let conn = self.read_db.lock().expect("read db lock poisoned");
         SettingsRepo::new(&conn)
             .get(SCREEN_PUSH_KEY)
             .ok()
@@ -329,7 +408,7 @@ impl Collector {
     /// How the Turing 3.5" screen is mounted (defaults to landscape, which is
     /// both the pusher's own default and the layout the screen was tuned for).
     pub fn screen_orientation(&self) -> ScreenOrientation {
-        let conn = self.db.lock().expect("db lock poisoned");
+        let conn = self.read_db.lock().expect("read db lock poisoned");
         SettingsRepo::new(&conn)
             .get(SCREEN_ORIENTATION_KEY)
             .ok()
@@ -345,7 +424,7 @@ impl Collector {
 
     /// Whether the small screen picture is turned 180° (defaults to off).
     pub fn screen_flip(&self) -> bool {
-        let conn = self.db.lock().expect("db lock poisoned");
+        let conn = self.read_db.lock().expect("read db lock poisoned");
         SettingsRepo::new(&conn)
             .get(SCREEN_FLIP_KEY)
             .ok()
@@ -368,7 +447,7 @@ impl Collector {
 
     /// The update version the user last chose to skip, if any.
     pub fn skipped_update_version(&self) -> Option<String> {
-        let conn = self.db.lock().expect("db lock poisoned");
+        let conn = self.read_db.lock().expect("read db lock poisoned");
         SettingsRepo::new(&conn)
             .get(SKIPPED_UPDATE_VERSION_KEY)
             .ok()
@@ -387,7 +466,7 @@ impl Collector {
     /// TeleAgent credentials (x-token + numeric userid) as last entered by the
     /// user. Empty strings mean "not configured".
     pub fn teleagent_credentials(&self) -> (String, String) {
-        let conn = self.db.lock().expect("db lock poisoned");
+        let conn = self.read_db.lock().expect("read db lock poisoned");
         let repo = SettingsRepo::new(&conn);
         let token = repo
             .get(TELEAGENT_TOKEN_KEY)
@@ -421,7 +500,7 @@ impl Collector {
 
     /// Return the locally stored WorkBuddy cookie (empty when not configured).
     pub fn workbuddy_cookie(&self) -> String {
-        let conn = self.db.lock().expect("db lock poisoned");
+        let conn = self.read_db.lock().expect("read db lock poisoned");
         SettingsRepo::new(&conn)
             .get(WORKBUDDY_COOKIE_KEY)
             .ok()
@@ -444,7 +523,7 @@ impl Collector {
 
     /// Return the locally stored Trae CN cookie (empty when not configured).
     pub fn trae_cookie(&self) -> String {
-        let conn = self.db.lock().expect("db lock poisoned");
+        let conn = self.read_db.lock().expect("read db lock poisoned");
         SettingsRepo::new(&conn)
             .get(TRAE_COOKIE_KEY)
             .ok()
@@ -517,5 +596,27 @@ mod tests {
 
         c.set_trae_cookie("").unwrap();
         assert_eq!(c.trae_cookie(), "");
+    }
+
+    /// The in-flight slot is exclusive: a trigger arriving mid-scan is skipped
+    /// and recorded as a pending rescan without stealing the slot, and the
+    /// guard releases the slot when dropped.
+    #[test]
+    fn scan_slot_is_exclusive_and_released_by_its_guard() {
+        let c = collector();
+
+        c.scanning.store(true, Ordering::Release);
+        assert!(c.run_scan().unwrap().is_empty());
+        assert!(c.scanning.load(Ordering::Acquire));
+        assert!(c.rescan.load(Ordering::Acquire));
+        assert!(c.scan_async().is_ok());
+        c.scanning.store(false, Ordering::Release);
+        c.rescan.store(false, Ordering::Release);
+
+        let guard = ScanGuard::acquire(&c.scanning).expect("slot is free");
+        assert!(c.scanning.load(Ordering::Acquire));
+        assert!(ScanGuard::acquire(&c.scanning).is_none());
+        drop(guard);
+        assert!(!c.scanning.load(Ordering::Acquire));
     }
 }
