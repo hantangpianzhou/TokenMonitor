@@ -13,6 +13,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use async_channel::{unbounded, Receiver, Sender};
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine as _;
 use rusqlite::Connection;
 
 use crate::core::model::{Provider, ScreenOrientation, ThemeColor};
@@ -54,10 +56,10 @@ const SCREEN_FLIP_KEY: &str = "screen.flip180";
 
 /// Settings keys for the TeleAgent credit-balance credentials.
 ///
-/// Stored as plain text by design (the user opted for local plaintext over
-/// DPAPI): the token is only ever sent to TeleAgent's own backend from this
-/// machine, never to a third party. Keeping it in `settings` means it survives
-/// restarts without extra OS-specific encryption plumbing.
+/// The token is wrapped with DPAPI before storage (base64 of `TM1` || DPAPI
+/// blob, see `teleagent_local::dpapi_protect`); values written by older builds
+/// without the marker still read back as plaintext. The userid is not a secret
+/// and stays plaintext.
 const TELEAGENT_TOKEN_KEY: &str = "credits.teleagent.token";
 const TELEAGENT_USERID_KEY: &str = "credits.teleagent.userid";
 
@@ -464,7 +466,9 @@ impl Collector {
     }
 
     /// TeleAgent credentials (x-token + numeric userid) as last entered by the
-    /// user. Empty strings mean "not configured".
+    /// user. Empty strings mean "not configured". The token is unwrapped from
+    /// its DPAPI-encrypted form; values written before encryption (no `TM1`
+    /// marker) read back as plaintext for backward compatibility.
     pub fn teleagent_credentials(&self) -> (String, String) {
         let conn = self.read_db.lock().expect("read db lock poisoned");
         let repo = SettingsRepo::new(&conn);
@@ -473,6 +477,7 @@ impl Collector {
             .ok()
             .flatten()
             .unwrap_or_default();
+        let token = unwrap_stored_token(&token);
         let userid = repo
             .get(TELEAGENT_USERID_KEY)
             .ok()
@@ -482,13 +487,27 @@ impl Collector {
     }
 
     /// Persist TeleAgent credentials. Empty strings clear the stored values.
+    /// The token is wrapped with DPAPI when available, falling back to
+    /// plaintext storage on platforms without it.
     pub fn set_teleagent_credentials(&self, token: &str, userid: &str) -> Result<()> {
         let conn = self.db.lock().expect("db lock poisoned");
         let repo = SettingsRepo::new(&conn);
         if token.trim().is_empty() {
             repo.remove(TELEAGENT_TOKEN_KEY)?;
         } else {
-            repo.set(TELEAGENT_TOKEN_KEY, token.trim())?;
+            let trimmed = token.trim();
+            match teleagent_local::dpapi_protect(trimmed.as_bytes()) {
+                Some(blob) => repo.set(TELEAGENT_TOKEN_KEY, &B64.encode(blob))?,
+                // DPAPI unavailable (non-Windows or failure): store plaintext so
+                // the credential still works, but say so instead of hiding the
+                // downgrade.
+                None => {
+                    eprintln!(
+                        "TokenMonitor: DPAPI unavailable; storing TeleAgent token as plaintext"
+                    );
+                    repo.set(TELEAGENT_TOKEN_KEY, trimmed)?;
+                }
+            }
         }
         if userid.trim().is_empty() {
             repo.remove(TELEAGENT_USERID_KEY)?;
@@ -545,6 +564,33 @@ impl Collector {
     }
 }
 
+/// Unwrap a stored TeleAgent token. Encrypted values are stored as
+/// base64(`TM1` || DPAPI-blob); those are decoded and DPAPI-unwrapped. A
+/// `TM1`-prefixed value that fails to unwrap (other Windows user, copied
+/// profile, corrupt) yields an empty token (treated as "not configured")
+/// instead of leaking ciphertext as if it were the token. Values without the
+/// marker are legacy plaintext and returned unchanged.
+fn unwrap_stored_token(stored: &str) -> String {
+    if stored.is_empty() {
+        return String::new();
+    }
+    if let Ok(bytes) = B64.decode(stored) {
+        match teleagent_local::unwrap_stored_blob(&bytes) {
+            teleagent_local::StoredToken::Decrypted(plain) => {
+                return String::from_utf8_lossy(&plain).into_owned();
+            }
+            teleagent_local::StoredToken::Unreadable => {
+                eprintln!(
+                    "TokenMonitor: stored TeleAgent token could not be decrypted (DPAPI); treating it as not configured"
+                );
+                return String::new();
+            }
+            teleagent_local::StoredToken::Plaintext => {}
+        }
+    }
+    stored.to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -596,6 +642,56 @@ mod tests {
 
         c.set_trae_cookie("").unwrap();
         assert_eq!(c.trae_cookie(), "");
+    }
+
+    fn raw_setting(c: &Collector, key: &str) -> Option<String> {
+        let conn = c.db();
+        let conn = conn.lock().unwrap();
+        SettingsRepo::new(&conn).get(key).unwrap()
+    }
+
+    fn raw_set(c: &Collector, key: &str, value: &str) {
+        let conn = c.db();
+        let conn = conn.lock().unwrap();
+        SettingsRepo::new(&conn).set(key, value).unwrap();
+    }
+
+    /// The token must not land in settings as the raw secret on Windows: it is
+    /// stored as base64(`TM1` || DPAPI blob).
+    #[test]
+    fn teleagent_token_is_not_stored_in_plaintext() {
+        let c = collector();
+        c.set_teleagent_credentials("token-value", "12345").unwrap();
+        let stored = raw_setting(&c, TELEAGENT_TOKEN_KEY).unwrap();
+        #[cfg(windows)]
+        {
+            assert_ne!(stored, "token-value");
+            let blob = B64.decode(&stored).unwrap();
+            assert!(blob.starts_with(b"TM1"));
+        }
+        #[cfg(not(windows))]
+        assert_eq!(stored, "token-value");
+    }
+
+    /// A token written by a build before DPAPI encryption still reads back.
+    #[test]
+    fn legacy_plaintext_token_still_reads_back() {
+        let c = collector();
+        raw_set(&c, TELEAGENT_TOKEN_KEY, "legacy-token");
+        assert_eq!(
+            c.teleagent_credentials(),
+            ("legacy-token".into(), "".into())
+        );
+    }
+
+    /// Ciphertext that cannot be unwrapped (other Windows user / corrupt) must
+    /// read as "not configured", never surface as if it were the token.
+    #[test]
+    fn unreadable_ciphertext_reads_as_not_configured() {
+        let c = collector();
+        let stored = B64.encode(b"TM1not-a-real-dpapi-blob");
+        raw_set(&c, TELEAGENT_TOKEN_KEY, &stored);
+        assert_eq!(c.teleagent_credentials(), ("".into(), "".into()));
     }
 
     /// The in-flight slot is exclusive: a trigger arriving mid-scan is skipped

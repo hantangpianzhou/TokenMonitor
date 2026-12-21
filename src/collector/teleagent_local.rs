@@ -191,8 +191,10 @@ fn epoch_to_utc(n: i64) -> Option<DateTime<Utc>> {
     Utc.timestamp_opt(secs, 0).single()
 }
 
+/// Thin wrapper over the Windows DPAPI: both directions share one `DataBlob`
+/// layout and one set of FFI declarations.
 #[cfg(windows)]
-fn dpapi_unprotect(blob: &[u8]) -> Option<Vec<u8>> {
+mod dpapi {
     use std::ffi::c_void;
 
     #[repr(C)]
@@ -203,6 +205,15 @@ fn dpapi_unprotect(blob: &[u8]) -> Option<Vec<u8>> {
 
     #[link(name = "crypt32")]
     unsafe extern "system" {
+        fn CryptProtectData(
+            data_in: *const DataBlob,
+            descr: *const u16,
+            entropy: *const DataBlob,
+            reserved: *mut c_void,
+            prompt: *mut c_void,
+            flags: u32,
+            data_out: *mut DataBlob,
+        ) -> i32;
         fn CryptUnprotectData(
             data_in: *const DataBlob,
             descr: *mut *mut u16,
@@ -218,43 +229,143 @@ fn dpapi_unprotect(blob: &[u8]) -> Option<Vec<u8>> {
         fn LocalFree(mem: *mut c_void) -> *mut c_void;
     }
 
-    if blob.is_empty() {
-        return None;
+    /// Copy the API's LocalAlloc'd output blob, free it, and return the bytes.
+    fn take_output(output: DataBlob) -> Option<Vec<u8>> {
+        if output.pb_data.is_null() {
+            return None;
+        }
+        // SAFETY: on success the API hands back a LocalAlloc'd buffer of
+        // `cb_data` bytes, which we copy before freeing it.
+        let bytes = unsafe { std::slice::from_raw_parts(output.pb_data, output.cb_data as usize) };
+        let result = bytes.to_vec();
+        unsafe { LocalFree(output.pb_data as *mut c_void) };
+        Some(result)
     }
-    let input = DataBlob {
-        cb_data: blob.len() as u32,
-        pb_data: blob.as_ptr() as *mut u8,
-    };
-    let mut output = DataBlob {
-        cb_data: 0,
-        pb_data: std::ptr::null_mut(),
-    };
-    // SAFETY: both blobs point at live buffers for the duration of the call;
-    // the API fills `output` with a LocalAlloc'd buffer we copy then free.
-    let ok = unsafe {
-        CryptUnprotectData(
-            &input,
-            std::ptr::null_mut(),
-            std::ptr::null(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            0,
-            &mut output,
-        )
-    };
-    if ok == 0 || output.pb_data.is_null() {
-        return None;
+
+    /// DPAPI-encrypt `plaintext` for the current Windows user.
+    pub(super) fn protect(plaintext: &[u8]) -> Option<Vec<u8>> {
+        if plaintext.is_empty() {
+            return None;
+        }
+        let input = DataBlob {
+            cb_data: plaintext.len() as u32,
+            pb_data: plaintext.as_ptr() as *mut u8,
+        };
+        let mut output = DataBlob {
+            cb_data: 0,
+            pb_data: std::ptr::null_mut(),
+        };
+        // SAFETY: `input` points at a live buffer; the API fills `output` with
+        // a LocalAlloc'd buffer we copy then free.
+        let ok = unsafe {
+            CryptProtectData(
+                &input,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+                &mut output,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        take_output(output)
     }
-    let bytes = unsafe { std::slice::from_raw_parts(output.pb_data, output.cb_data as usize) };
-    let result = bytes.to_vec();
-    unsafe { LocalFree(output.pb_data as *mut c_void) };
-    Some(result)
+
+    /// DPAPI-decrypt a blob produced by [`protect`] as the same user.
+    pub(super) fn unprotect(blob: &[u8]) -> Option<Vec<u8>> {
+        if blob.is_empty() {
+            return None;
+        }
+        let input = DataBlob {
+            cb_data: blob.len() as u32,
+            pb_data: blob.as_ptr() as *mut u8,
+        };
+        let mut output = DataBlob {
+            cb_data: 0,
+            pb_data: std::ptr::null_mut(),
+        };
+        // SAFETY: see `protect`.
+        let ok = unsafe {
+            CryptUnprotectData(
+                &input,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+                &mut output,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        take_output(output)
+    }
+}
+
+#[cfg(windows)]
+fn dpapi_unprotect(blob: &[u8]) -> Option<Vec<u8>> {
+    dpapi::unprotect(blob)
 }
 
 /// DPAPI only exists on Windows; elsewhere the feature simply reports "absent".
 #[cfg(not(windows))]
 fn dpapi_unprotect(_blob: &[u8]) -> Option<Vec<u8>> {
     None
+}
+
+/// Storage marker distinguishing a DPAPI-wrapped token (`TM1` || blob) from a
+/// legacy plaintext value.
+const TOKEN_MARKER: &[u8] = b"TM1";
+
+/// Wrap `plaintext` for storage in local settings: `TM1` || DPAPI blob.
+/// Returns `None` on non-Windows or DPAPI failure; callers fall back to
+/// plaintext storage so the credential still works.
+#[cfg(windows)]
+pub(crate) fn dpapi_protect(plaintext: &[u8]) -> Option<Vec<u8>> {
+    if plaintext.is_empty() {
+        return None;
+    }
+    let blob = dpapi::protect(plaintext)?;
+    let mut result = Vec::with_capacity(blob.len() + TOKEN_MARKER.len());
+    result.extend_from_slice(TOKEN_MARKER);
+    result.extend_from_slice(&blob);
+    Some(result)
+}
+
+/// DPAPI protect on non-Windows is unavailable; return `None`.
+#[cfg(not(windows))]
+pub(crate) fn dpapi_protect(_plaintext: &[u8]) -> Option<Vec<u8>> {
+    None
+}
+
+/// How a stored token blob (already base64-decoded by the caller) should be
+/// interpreted.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum StoredToken {
+    /// No `TM1` marker: a legacy plaintext token written before encryption.
+    Plaintext,
+    /// `TM1`-prefixed and successfully DPAPI-unwrapped.
+    Decrypted(Vec<u8>),
+    /// `TM1`-prefixed but unwrapping failed (wrong Windows user, copied
+    /// profile, corrupt value). Callers must not treat the ciphertext as a
+    /// usable token.
+    Unreadable,
+}
+
+/// Classify and unwrap a stored token blob: only `TM1`-prefixed blobs are
+/// DPAPI ciphertext; anything else is legacy plaintext.
+pub(crate) fn unwrap_stored_blob(bytes: &[u8]) -> StoredToken {
+    match bytes.strip_prefix(TOKEN_MARKER) {
+        Some(blob) => match dpapi_unprotect(blob) {
+            Some(plain) => StoredToken::Decrypted(plain),
+            None => StoredToken::Unreadable,
+        },
+        None => StoredToken::Plaintext,
+    }
 }
 
 #[cfg(test)]
@@ -309,5 +420,22 @@ mod tests {
         let key = [0u8; 32];
         let encoded = B64.encode(b"raw-token-not-encrypted");
         assert!(decrypt_v10(&key, &encoded).is_err());
+    }
+
+    #[test]
+    fn tm1_marker_separates_ciphertext_from_legacy_plaintext() {
+        assert_eq!(unwrap_stored_blob(b"raw-token"), StoredToken::Plaintext);
+        assert_eq!(unwrap_stored_blob(b"TM1garbage"), StoredToken::Unreadable);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dpapi_protect_roundtrips_through_unwrap() {
+        let wrapped = dpapi_protect(b"hello-token").unwrap();
+        assert!(wrapped.starts_with(b"TM1"));
+        assert_eq!(
+            unwrap_stored_blob(&wrapped),
+            StoredToken::Decrypted(b"hello-token".to_vec())
+        );
     }
 }
