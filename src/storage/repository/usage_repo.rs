@@ -92,50 +92,65 @@ impl<'a> UsageRepo<'a> {
     }
 
     /// Recompute `cost_micros` for every row against the current price table.
-    /// Returns the number of rows updated. One-time backfill: only `(id, cost)`
-    /// pairs are held in memory (never full records), and the writes are
-    /// batched so a crash mid-pass is safely re-run next start.
+    /// Returns the number of rows updated. One-time backfill: reads and
+    /// writes in `BATCH`-sized rounds (never holding the whole table in
+    /// memory), each round committed independently so a crash mid-pass is
+    /// safely re-run next start.
     pub fn recompute_all_costs(&self, pricer: &Pricer) -> Result<u64> {
         const BATCH: usize = 2000;
 
-        let mut costs: Vec<(i64, u64)> = Vec::new();
-        {
-            let mut stmt = self.conn.prepare(
-                "SELECT id, provider, model, input_tokens, output_tokens,
-                        cache_read_tokens, cache_write_tokens
-                 FROM usage_records",
-            )?;
-            let rows = stmt.query_map([], |row| {
-                let provider_id: String = row.get("provider")?;
-                let provider =
-                    Provider::from_id(&provider_id).ok_or_else(|| sqlite_error(&provider_id))?;
-                let model: String = row.get("model")?;
-                let cost = pricer.cost_micros(
-                    provider,
-                    &model,
-                    row.get::<_, i64>("input_tokens")? as u64,
-                    row.get::<_, i64>("output_tokens")? as u64,
-                    row.get::<_, i64>("cache_read_tokens")? as u64,
-                    row.get::<_, i64>("cache_write_tokens")? as u64,
-                );
-                Ok((row.get::<_, i64>("id")?, cost))
-            })?;
-            for row in rows {
-                costs.push(row?);
-            }
-        }
-
         let mut updated = 0u64;
-        for chunk in costs.chunks(BATCH) {
+        let mut last_id = 0i64;
+        loop {
+            // Read one batch of (id, cost) pairs, starting after the last id
+            // processed. The SELECT cursor is closed (stmt dropped) before the
+            // UPDATE runs, since rusqlite forbids a connection from having a
+            // read cursor and a write statement alive at the same time.
+            let mut batch: Vec<(i64, u64)> = Vec::with_capacity(BATCH);
+            {
+                let mut stmt = self.conn.prepare(
+                    "SELECT id, provider, model, input_tokens, output_tokens,
+                            cache_read_tokens, cache_write_tokens
+                     FROM usage_records
+                     WHERE id > ?1
+                     ORDER BY id
+                     LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![last_id, BATCH as i64], |row| {
+                    let provider_id: String = row.get("provider")?;
+                    let provider = Provider::from_id(&provider_id)
+                        .ok_or_else(|| sqlite_error(&provider_id))?;
+                    let model: String = row.get("model")?;
+                    let cost = pricer.cost_micros(
+                        provider,
+                        &model,
+                        row.get::<_, i64>("input_tokens")? as u64,
+                        row.get::<_, i64>("output_tokens")? as u64,
+                        row.get::<_, i64>("cache_read_tokens")? as u64,
+                        row.get::<_, i64>("cache_write_tokens")? as u64,
+                    );
+                    Ok((row.get::<_, i64>("id")?, cost))
+                })?;
+                for row in rows {
+                    batch.push(row?);
+                }
+            }
+
+            if batch.is_empty() {
+                break;
+            }
+
             let tx = self.conn.unchecked_transaction()?;
             {
                 let mut stmt =
                     tx.prepare("UPDATE usage_records SET cost_micros = ?1 WHERE id = ?2")?;
-                for (id, cost) in chunk {
+                for (id, cost) in &batch {
                     updated += stmt.execute(params![*cost as i64, *id])? as u64;
                 }
             }
             tx.commit()?;
+
+            last_id = batch.last().expect("non-empty batch").0;
         }
         Ok(updated)
     }
@@ -261,6 +276,8 @@ impl<'a> UsageRepo<'a> {
         &self,
         w: &TimeWindow,
     ) -> Result<BTreeMap<Provider, Vec<(String, SumStats)>>> {
+        // SAFETY: no user input reaches this SQL — `provider` and `model` are
+        // literal column names, only the time bounds are bound as params.
         let sql = format!(
             "SELECT provider, model,
                 COUNT(*),
@@ -400,6 +417,8 @@ impl<'a> UsageRepo<'a> {
                 vec![w.start.to_rfc3339(), w.end.to_rfc3339()],
             ),
         };
+        // SAFETY: `where_sql` is built above from constant column names only;
+        // the time bounds are bound as params, never interpolated.
         let sql = format!(
             "SELECT date(started_at, '+8 hours'),
                     COUNT(*),
@@ -429,6 +448,8 @@ impl<'a> UsageRepo<'a> {
         group_sql: &str,
         w: &TimeWindow,
     ) -> Result<Vec<(String, SumStats)>> {
+        // SAFETY: `group_sql` is a constant column expression passed by callers
+        // (e.g. "provider", "project", "date(...)"); no user input is interpolated.
         let sql = format!(
             "SELECT {group_sql},
                 COUNT(*),
@@ -466,6 +487,8 @@ impl<'a> UsageRepo<'a> {
         where_sql: &str,
         params: impl rusqlite::Params,
     ) -> Result<Vec<UsageRecord>> {
+        // SAFETY: `where_sql` is a constant column expression from callers
+        // (e.g. "provider = ?1 AND ..."); only bound params carry values.
         let sql = format!("SELECT * FROM usage_records WHERE {where_sql} ORDER BY started_at");
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(params, record_from_row)?;
@@ -516,11 +539,15 @@ fn record_from_row(row: &Row<'_>) -> rusqlite::Result<UsageRecord> {
     })
 }
 
+/// Error raised when a `usage_records` row references a provider id that is
+/// no longer in the [`Provider`] enum (e.g. a row written by an older build
+/// after a provider was removed). The message marks it as a data-integrity
+/// issue so it is not misread as a type-conversion failure.
 fn sqlite_error(provider_id: &str) -> rusqlite::Error {
     rusqlite::Error::FromSqlConversionFailure(
         0,
         rusqlite::types::Type::Text,
-        format!("unknown provider id {provider_id:?}").into(),
+        format!("data integrity: unknown provider id {provider_id:?}").into(),
     )
 }
 
@@ -608,5 +635,34 @@ mod tests {
             Some(&Utc.with_ymd_and_hms(2026, 11, 17, 7, 16, 12).unwrap())
         );
         assert!(!map.contains_key(&Provider::Claude));
+    }
+
+    /// Backfill reads/writes in keyset batches; exceeding one batch must still
+    /// visit every row exactly once.
+    #[test]
+    fn recompute_all_costs_spans_multiple_batches() {
+        const ROWS: u32 = 2_500;
+        let conn = Connection::open_in_memory().unwrap();
+        sqlite::init_schema(&conn).unwrap();
+        let repo = UsageRepo::new(&conn);
+        let rows: Vec<UsageRecord> = (0..ROWS)
+            .map(|i| {
+                let mut r = record(Provider::Claude, 1_000, 0, 1);
+                r.fingerprint = format!("fp-batch-{i}");
+                r
+            })
+            .collect();
+        repo.batch_insert_dedup(&rows).unwrap();
+
+        let updated = repo.recompute_all_costs(Pricer::global()).unwrap();
+        assert_eq!(updated, u64::from(ROWS));
+        let stale: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM usage_records WHERE cost_micros = 0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stale, 0);
     }
 }
