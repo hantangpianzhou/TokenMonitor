@@ -39,6 +39,9 @@ unsafe extern "system" {
         flags: u32,
     ) -> i32;
     fn ShowWindow(hwnd: isize, n_cmd_show: c_int) -> i32;
+    /// Brings a window to the foreground (used by one-click credential
+    /// reminders to focus an already-open credentials window).
+    fn SetForegroundWindow(hwnd: isize) -> i32;
     fn GetClientRect(hwnd: isize, lprect: *mut Rect) -> i32;
     /// The client area's top-left in **screen** px. Together with `GetWindowRect`
     /// it gives the client's origin *inside the window* — the space dock snapping
@@ -99,6 +102,8 @@ const HWND_TOPMOST: isize = -1;
 const HWND_NOTOPMOST: isize = -2;
 const SW_SHOW: c_int = 5;
 const SW_HIDE: c_int = 0;
+/// Restore (un-minimize / un-hide) a window before focusing it.
+const SW_RESTORE: c_int = 9;
 /// `GetSystemMetrics` index for the system double-click width (px). Used as the
 /// distance tolerance when timing the ball's two presses into a double-click.
 const SM_CXDOUBLECLK: c_int = 36;
@@ -128,6 +133,19 @@ pub fn show_window(hwnd: isize, visible: bool) {
     }
     unsafe {
         ShowWindow(hwnd, if visible { SW_SHOW } else { SW_HIDE });
+    }
+}
+
+/// Restore a hidden/minimized window and bring it to the foreground. Used by
+/// the one-click credit reminder to focus an already-open credentials window
+/// (a bare `ShowWindow(SW_SHOW)` leaves it behind the main window).
+pub fn activate_window(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        ShowWindow(hwnd, SW_RESTORE);
+        SetForegroundWindow(hwnd);
     }
 }
 

@@ -1222,6 +1222,12 @@ pub fn ensure_floating_window(cx: &mut App) {
 #[cfg(target_os = "windows")]
 static CREDENTIALS_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
+/// GPUI handle to the credentials window, used to switch its active agent tab
+/// when a one-click credit reminder targets an already-open window.
+#[cfg(target_os = "windows")]
+static CREDENTIALS_WINDOW: std::sync::Mutex<Option<gpui::AnyWindowHandle>> =
+    std::sync::Mutex::new(None);
+
 #[cfg(target_os = "windows")]
 fn credentials_hwnd() -> isize {
     CREDENTIALS_HWND.load(Ordering::SeqCst)
@@ -1233,12 +1239,26 @@ fn credentials_hwnd() -> isize {
 /// is only written inside `open_window`'s constructor, so two calls arriving
 /// before that callback would otherwise create two windows.
 pub fn ensure_credentials_window(cx: &mut App) {
+    ensure_credentials_window_for(None, cx);
+}
+
+/// Open (or focus) the standalone credentials window, optionally pre-selecting
+/// the agent tab for `provider`. The credit reminder's one-click buttons pass
+/// `Some(provider)` so the popup opens on the affected agent instead of the
+/// default TeleAgent tab; the tray entry passes `None`.
+pub fn ensure_credentials_window_for(provider: Option<Provider>, cx: &mut App) {
     #[cfg(target_os = "windows")]
     {
         static OPENING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let target = provider.and_then(super::credentials_window::ActiveAgent::from_provider);
         let hwnd = credentials_hwnd();
         if hwnd != 0 && crate::platform::is_window_alive(hwnd) {
-            show_window(hwnd, true);
+            // Already open: bring it to the front (ShowWindow(SW_SHOW) alone
+            // leaves it behind the main window) and switch to the target tab.
+            crate::platform::activate_window(hwnd);
+            if let Some(agent) = target {
+                focus_credentials_agent(agent, cx);
+            }
             return;
         }
         if OPENING.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -1251,24 +1271,59 @@ pub fn ensure_credentials_window(cx: &mut App) {
                 window_min_size: Some(size(px(400.0), px(420.0))),
                 ..Default::default()
             },
-            |window, cx| {
+            move |window, cx| {
                 #[cfg(target_os = "windows")]
-                if let Ok(h) = HasWindowHandle::window_handle(&*window) {
-                    if let RawWindowHandle::Win32(win) = h.as_raw() {
-                        CREDENTIALS_HWND.store(win.hwnd.get() as isize, Ordering::SeqCst);
+                {
+                    if let Ok(h) = HasWindowHandle::window_handle(&*window) {
+                        if let RawWindowHandle::Win32(win) = h.as_raw() {
+                            CREDENTIALS_HWND.store(win.hwnd.get() as isize, Ordering::SeqCst);
+                        }
                     }
+                    *CREDENTIALS_WINDOW
+                        .lock()
+                        .expect("credentials window lock poisoned") =
+                        Some(gpui::Window::window_handle(&*window));
                 }
-                let view = cx.new(|cx| super::credentials_window::CredentialsView::new(window, cx));
+                let view = cx.new(|cx| {
+                    super::credentials_window::CredentialsView::new_with_agent(target, window, cx)
+                });
                 cx.new(|cx| gpui_component::Root::new(view, window, cx).bordered(false))
             },
         );
         if handle.is_err() {
             CREDENTIALS_HWND.store(0, Ordering::SeqCst);
+            *CREDENTIALS_WINDOW
+                .lock()
+                .expect("credentials window lock poisoned") = None;
         }
         OPENING.store(false, std::sync::atomic::Ordering::SeqCst);
     }
     #[cfg(not(target_os = "windows"))]
-    let _ = cx;
+    let _ = (provider, cx);
+}
+
+/// Switch an already-open credentials window to `agent` (the reminder reuses
+/// the singleton window instead of stacking another one).
+#[cfg(target_os = "windows")]
+fn focus_credentials_agent(agent: super::credentials_window::ActiveAgent, cx: &mut App) {
+    let handle = CREDENTIALS_WINDOW.lock().ok().and_then(|slot| *slot);
+    let Some(handle) = handle else {
+        return;
+    };
+    let _ = handle.update(cx, |root_view, window, cx| {
+        let Ok(root) = root_view.downcast::<gpui_component::Root>() else {
+            return;
+        };
+        let view = root
+            .read(cx)
+            .view()
+            .clone()
+            .downcast::<super::credentials_window::CredentialsView>()
+            .ok();
+        if let Some(view) = view {
+            view.update(cx, |view, cx| view.select_agent(agent, window, cx));
+        }
+    });
 }
 
 /// Mirror the floating ball's visibility into the settings table, so the next

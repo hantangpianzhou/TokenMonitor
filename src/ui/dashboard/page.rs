@@ -152,6 +152,7 @@ fn agent_section(app: &mut TokenMonitorApp, cx: &mut Context<TokenMonitorApp>) -
                             app.state.by_provider_model.get(provider),
                             app.state.expanded_provider == Some(*provider),
                             app.state.credits.as_slice(),
+                            app.state.credit_alerts.as_slice(),
                             tab_label,
                         )
                     }))

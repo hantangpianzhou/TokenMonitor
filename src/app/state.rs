@@ -152,6 +152,20 @@ pub enum CreditFetchState {
     Failed(String),
 }
 
+/// A credit-provider credential problem from the latest refresh: the saved
+/// credential is missing/expired/rejected, so the user has to replace it.
+///
+/// Unlike [`CreditFetchState`]'s free-form warnings (which also carry network
+/// and storage hiccups), these are exactly the cases where the main window
+/// should raise a prominent reminder with a one-click jump to the credentials
+/// window for `provider`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreditAlert {
+    pub provider: Provider,
+    /// User-facing reason, e.g. "WorkBuddy 凭据已失效（http status 401）".
+    pub message: String,
+}
+
 /// App-wide UI state.
 #[derive(Debug, Clone, Default)]
 pub struct AppState {
@@ -176,6 +190,10 @@ pub struct AppState {
     /// loaded from the `credit_entries` snapshot table. Separate from usage stats.
     pub credits: Vec<CreditLot>,
     pub credit_state: CreditFetchState,
+    /// Credential-expiry reminders from the latest credit refresh; drives the
+    /// main-window banner. Empty when all configured credentials are valid or
+    /// when the only failures are transient (not credential-related).
+    pub credit_alerts: Vec<CreditAlert>,
     /// Hovered heatmap cell, used to render the report page's per-day tooltip.
     pub report_hover: Option<ReportHover>,
 }

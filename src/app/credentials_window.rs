@@ -25,8 +25,8 @@ use super::app::{APP_WEAK, COLLECTOR};
 
 const AGENTS: [&str; 3] = ["TeleAgent", "WorkBuddy", "Trae CN"];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ActiveAgent {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ActiveAgent {
     TeleAgent,
     WorkBuddy,
     Trae,
@@ -38,6 +38,27 @@ impl ActiveAgent {
             1 => Self::WorkBuddy,
             2 => Self::Trae,
             _ => Self::TeleAgent,
+        }
+    }
+
+    /// Row in the agent dropdown (`AGENTS` order).
+    fn row(self) -> usize {
+        match self {
+            Self::TeleAgent => 0,
+            Self::WorkBuddy => 1,
+            Self::Trae => 2,
+        }
+    }
+
+    /// Map a credit provider with a form in this window to its agent tab.
+    /// AtomCode (and providers without local credentials) return `None`.
+    pub(crate) fn from_provider(provider: crate::core::model::Provider) -> Option<Self> {
+        use crate::core::model::Provider;
+        match provider {
+            Provider::TeleAgent => Some(Self::TeleAgent),
+            Provider::Workbuddy => Some(Self::WorkBuddy),
+            Provider::Trae => Some(Self::Trae),
+            _ => None,
         }
     }
 }
@@ -69,7 +90,18 @@ pub struct CredentialsView {
 }
 
 impl CredentialsView {
+    /// Settings-page form: always starts on the first agent.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::new_with_agent(None, window, cx)
+    }
+
+    /// Standalone window factory. A one-click reminder passes the affected
+    /// agent so the popup opens already on the right tab.
+    pub(crate) fn new_with_agent(
+        initial: Option<ActiveAgent>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         // Same read path as `TokenMonitorApp::new`. No collector (test context)
         // leaves fields empty instead of panicking.
         let (saved_token, saved_userid, saved_workbuddy, saved_trae) = COLLECTOR
@@ -97,16 +129,17 @@ impl CredentialsView {
             CredField { label, input }
         }
 
+        let active = initial.unwrap_or(ActiveAgent::TeleAgent);
         let agents: Vec<SharedString> = AGENTS.iter().map(|s| SharedString::from(*s)).collect();
         let agent_select =
-            cx.new(|cx| SelectState::new(agents, Some(IndexPath::default()), window, cx));
+            cx.new(|cx| SelectState::new(agents, Some(IndexPath::new(active.row())), window, cx));
         cx.subscribe(&agent_select, Self::on_agent_selected)
             .detach();
 
         Self {
             weak_self: cx.entity().downgrade(),
             agent_select,
-            active: ActiveAgent::TeleAgent,
+            active,
             notice: None,
             notice_generation: 0,
             teleagent_token: field(
@@ -167,6 +200,22 @@ impl CredentialsView {
             });
         })
         .detach();
+    }
+
+    /// Switch the form to `agent` (used when a reminder's one-click button
+    /// focuses an already-open window). Keeps the dropdown in sync.
+    pub(crate) fn select_agent(
+        &mut self,
+        agent: ActiveAgent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active = agent;
+        let value = SharedString::from(AGENTS[agent.row()]);
+        self.agent_select.update(cx, |select, cx| {
+            select.set_selected_value(&value, window, cx)
+        });
+        cx.notify();
     }
 
     fn on_agent_selected(
@@ -354,5 +403,29 @@ impl Render for CredentialsView {
                         "凭据只保存在本机，仅用于向各家官方接口查询积分。保存后立即刷新。\n{hint}"
                     ))),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ActiveAgent;
+    use crate::core::model::Provider;
+
+    #[test]
+    fn provider_maps_to_its_credentials_tab() {
+        assert_eq!(
+            ActiveAgent::from_provider(Provider::TeleAgent),
+            Some(ActiveAgent::TeleAgent)
+        );
+        assert_eq!(
+            ActiveAgent::from_provider(Provider::Workbuddy),
+            Some(ActiveAgent::WorkBuddy)
+        );
+        assert_eq!(
+            ActiveAgent::from_provider(Provider::Trae),
+            Some(ActiveAgent::Trae)
+        );
+        assert_eq!(ActiveAgent::from_provider(Provider::AtomCode), None);
+        assert_eq!(ActiveAgent::from_provider(Provider::Claude), None);
     }
 }
