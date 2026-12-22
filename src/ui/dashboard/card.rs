@@ -3,12 +3,14 @@
 use chrono::{DateTime, Utc};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    div, px, size, svg, AnyElement, App, Context, ElementId, InteractiveElement, IntoElement,
+    div, px, size, svg, AnyElement, App, Context, ElementId, Hsla, InteractiveElement, IntoElement,
     ParentElement, StatefulInteractiveElement, Styled, WeakEntity,
 };
 use gpui_component::{h_flex, v_flex, ActiveTheme, StyledExt};
 
 use crate::app::app::TokenMonitorApp;
+use crate::app::credentials_window::ActiveAgent;
+use crate::app::state::CreditAlert;
 use crate::core::aggregation::SumStats;
 use crate::core::model::{CreditLot, Provider};
 use crate::format::{format_cost_usd, format_recent_time, format_tokens_compact};
@@ -25,20 +27,60 @@ pub fn provider_card(
     models: Option<&Vec<(String, SumStats)>>,
     expanded: bool,
     credits: &[CreditLot],
+    alerts: &[CreditAlert],
     tab_label: &str,
 ) -> AnyElement {
     let p = crate::ui::palette(cx);
     let has_usage = stats.records > 0;
     let now = Utc::now();
     let credit_lot = super::credit_section::earliest_for_provider(credits, provider, now);
-    // Built up-front so the header closure can take ownership without borrowing
-    // the palette, which the rest of the card still uses.
-    let credit_line: Option<AnyElement> = credit_lot.map(|lot| {
-        div()
-            .ml_2()
-            .child(super::credit_section::provider_credits_line(lot, now, &p))
-            .into_any_element()
-    });
+    // Header credit slot. Normally it shows the soonest-expiring lot; when
+    // this provider's saved credential has expired or been rejected it shows
+    // "凭据已过期" instead, with a button that opens the credentials window on
+    // this provider's agent tab for a manual paste.
+    let has_alert = alerts.iter().any(|a| a.provider == provider);
+    let credit_line: Option<AnyElement> = if has_alert {
+        let danger = cx.theme().danger;
+        let mut row = h_flex().ml_2().items_center().gap_2().child(
+            h_flex()
+                .items_center()
+                .gap_1()
+                .child(div().text_xs().text_color(danger).child("⚠"))
+                .child(div().text_xs().text_color(danger).child("凭据已过期")),
+        );
+        if ActiveAgent::from_provider(provider).is_some() {
+            row = row.child(
+                div()
+                    .id(ElementId::Name(
+                        format!("credit-expired-update-{}", provider.id()).into(),
+                    ))
+                    .h(px(20.0))
+                    .px(px(8.0))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .rounded(px(10.0))
+                    .border_1()
+                    .border_color(Hsla { a: 0.5, ..danger })
+                    .bg(Hsla { a: 0.12, ..danger })
+                    .hover(move |style| style.bg(Hsla { a: 0.26, ..danger }))
+                    .text_xs()
+                    .text_color(danger)
+                    .child("更新凭据")
+                    .on_click(move |_, _, cx: &mut App| {
+                        crate::app::app::ensure_credentials_window_for(Some(provider), cx);
+                    }),
+            );
+        }
+        Some(row.into_any_element())
+    } else {
+        credit_lot.map(|lot| {
+            div()
+                .ml_2()
+                .child(super::credit_section::provider_credits_line(lot, now, &p))
+                .into_any_element()
+        })
+    };
 
     v_flex()
         .w_full()
@@ -186,6 +228,7 @@ fn provider_icon_bytes(provider: Provider) -> Option<&'static [u8]> {
         "atomcode" => Some(include_bytes!("../../../assets/icons/atomcode.svg")),
         "codearts" => Some(include_bytes!("../../../assets/icons/codearts.svg")),
         "teleagent" => Some(include_bytes!("../../../assets/icons/teleagent.svg")),
+        "qwenwork" => Some(include_bytes!("../../../assets/icons/qwenwork.svg")),
         _ => None,
     }
 }

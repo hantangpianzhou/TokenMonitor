@@ -24,6 +24,7 @@ pub enum Provider {
     AtomCode,
     CodeArts,
     TeleAgent,
+    QwenWork,
 }
 
 impl std::fmt::Display for Provider {
@@ -33,7 +34,7 @@ impl std::fmt::Display for Provider {
 }
 
 impl Provider {
-    pub const ALL: [Provider; 15] = [
+    pub const ALL: [Provider; 16] = [
         Provider::Claude,
         Provider::Codex,
         Provider::Gemini,
@@ -49,6 +50,7 @@ impl Provider {
         Provider::AtomCode,
         Provider::CodeArts,
         Provider::TeleAgent,
+        Provider::QwenWork,
     ];
 
     /// Stable lowercase identifier, used as the DB provider column and serde tag.
@@ -69,6 +71,7 @@ impl Provider {
             Provider::AtomCode => "atomcode",
             Provider::CodeArts => "codearts",
             Provider::TeleAgent => "teleagent",
+            Provider::QwenWork => "qwenwork",
         }
     }
 
@@ -89,6 +92,7 @@ impl Provider {
             Provider::AtomCode => "AtomCode",
             Provider::CodeArts => "CodeArts",
             Provider::TeleAgent => "TeleAgent",
+            Provider::QwenWork => "QwenWork",
         }
     }
 
