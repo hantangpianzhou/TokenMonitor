@@ -48,6 +48,9 @@ pub const ENTITLEMENT_URL: &str =
     "https://api.trae.cn/trae/api/v2/pay/user_current_entitlement_list";
 pub const ORIGIN: &str = "https://www.trae.cn";
 pub const REFERER: &str = "https://www.trae.cn/";
+/// Usage dashboard the user logs into to view credit packs and copy the
+/// session cookie ("头像 → 用量管理").
+pub const WEB_URL: &str = "https://www.trae.cn/dashboard#usage";
 /// Trae's gateway (like WorkBuddy's) is picky about non-browser clients.
 pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0";
 

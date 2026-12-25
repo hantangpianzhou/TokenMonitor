@@ -33,8 +33,10 @@ pub const PAID_PACKAGES_URL: &str =
 /// Free grants: daily check-in, activity rewards, newcomer bonuses, etc.
 pub const FREE_PACKAGES_URL: &str =
     "https://www.workbuddy.cn/billing/meter/get-user-resource-free-packages";
+/// Page the user opens (and logs into) to view credits and copy the cookie.
+pub const WEB_URL: &str = "https://www.workbuddy.cn/profile/plans-usage";
 /// Page that originates the browser requests.
-pub const REFERER: &str = "https://www.workbuddy.cn/profile/plans-usage";
+pub const REFERER: &str = WEB_URL;
 
 /// Beijing time (UTC+8), used by WorkBuddy's string timestamps.
 const CN_OFFSET_SECONDS: i32 = 8 * 3600;

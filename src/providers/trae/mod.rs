@@ -123,6 +123,33 @@ impl TraeSource {
             .is_some_and(|e| e.eq_ignore_ascii_case("json"))
     }
 
+    /// Candidate live app data dirs under `config_dir` (Roaming on Windows):
+    /// the CN build first, then the international one. These hold the
+    /// encrypted `database.db` Trae writes while an agent turn runs — not
+    /// usage data, only an activity signal (see [`ProviderSource::activity_dirs`]).
+    fn activity_dir_candidates(config_dir: &Path) -> Vec<PathBuf> {
+        ["Trae CN", "Trae"]
+            .iter()
+            .map(|name| config_dir.join(name).join("ModularData").join("ai-agent"))
+            .collect()
+    }
+
+    /// Existing live app data dirs — only those that actually hold a
+    /// `database.db`, mirroring the collector's detection so a stale/empty
+    /// directory cannot light the lamp on unrelated writes.
+    fn activity_dirs_in(config_dir: &Path) -> Vec<PathBuf> {
+        Self::activity_dir_candidates(config_dir)
+            .into_iter()
+            .filter(|d| d.join("database.db").is_file())
+            .collect()
+    }
+
+    fn existing_activity_dirs() -> Vec<PathBuf> {
+        dirs::config_dir()
+            .map(|config_dir| Self::activity_dirs_in(&config_dir))
+            .unwrap_or_default()
+    }
+
     /// Parse one JSON-array cache file, emitting a record per session.
     fn parse_file(
         path: &Path,
@@ -201,6 +228,18 @@ impl ProviderSource for TraeSource {
         } else {
             Ok(dirs)
         }
+    }
+
+    /// Trae's live activity lives in its encrypted `database.db`, not in the
+    /// tokscale cache that `data_dirs()` exposes — without this the activity
+    /// lamp never lights while a Trae agent is running. An explicit
+    /// `data_dir_override` replaces the source entirely, so there is no live
+    /// app to watch in that case.
+    fn activity_dirs(&self) -> Vec<PathBuf> {
+        if self.config.data_dir_override.is_some() {
+            return Vec::new();
+        }
+        Self::existing_activity_dirs()
     }
 
     fn scan(&self, emit: &mut dyn FnMut(UsageRecord)) -> Result<ScanOutput, ProviderError> {
@@ -487,5 +526,34 @@ mod tests {
         )
         .unwrap();
         assert_ne!(fp1, src.scan_fingerprint().unwrap());
+    }
+
+    /// The activity lamp's Trae signal: only a real `ModularData/ai-agent`
+    /// dir holding `database.db` counts, CN build first, then international.
+    #[test]
+    fn activity_dirs_find_only_live_app_dirs() {
+        let root = tempdir().unwrap();
+        assert!(TraeSource::activity_dirs_in(root.path()).is_empty());
+
+        let cn = root
+            .path()
+            .join("Trae CN")
+            .join("ModularData")
+            .join("ai-agent");
+        fs::create_dir_all(&cn).unwrap();
+        fs::write(cn.join("database.db"), b"db").unwrap();
+        assert_eq!(TraeSource::activity_dirs_in(root.path()), vec![cn.clone()]);
+
+        // A sibling dir without database.db is not an activity root.
+        let intl = root
+            .path()
+            .join("Trae")
+            .join("ModularData")
+            .join("ai-agent");
+        fs::create_dir_all(&intl).unwrap();
+        assert_eq!(TraeSource::activity_dirs_in(root.path()), vec![cn.clone()]);
+
+        fs::write(intl.join("database.db"), b"db").unwrap();
+        assert_eq!(TraeSource::activity_dirs_in(root.path()), vec![cn, intl]);
     }
 }

@@ -18,18 +18,20 @@ use gpui::{
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputState};
+use gpui_component::link::Link;
 use gpui_component::select::{Select, SelectEvent, SelectState};
 use gpui_component::{h_flex, v_flex, ActiveTheme as _, IndexPath, StyledExt as _};
 
 use super::app::{APP_WEAK, COLLECTOR};
 
-const AGENTS: [&str; 3] = ["TeleAgent", "WorkBuddy", "Trae CN"];
+const AGENTS: [&str; 4] = ["TeleAgent", "WorkBuddy", "Trae CN", "QwenWork"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ActiveAgent {
     TeleAgent,
     WorkBuddy,
     Trae,
+    QwenWork,
 }
 
 impl ActiveAgent {
@@ -37,6 +39,7 @@ impl ActiveAgent {
         match row {
             1 => Self::WorkBuddy,
             2 => Self::Trae,
+            3 => Self::QwenWork,
             _ => Self::TeleAgent,
         }
     }
@@ -47,10 +50,24 @@ impl ActiveAgent {
             Self::TeleAgent => 0,
             Self::WorkBuddy => 1,
             Self::Trae => 2,
+            Self::QwenWork => 3,
         }
     }
 
-    /// Map a credit provider with a form in this window to its agent tab.
+    /// Provider page that shows this agent's credits. Opening it lets the
+    /// user log in first, then copy the cookie/token from the browser (or, for
+    /// QwenWork, re-authenticate its desktop client).
+    pub(crate) fn web_url(self) -> &'static str {
+        use crate::core::credits;
+        match self {
+            Self::TeleAgent => credits::teleagent::WEB_URL,
+            Self::WorkBuddy => credits::workbuddy::WEB_URL,
+            Self::Trae => credits::trae::WEB_URL,
+            Self::QwenWork => credits::qwenwork::WEB_URL,
+        }
+    }
+
+    /// Map a credit provider with a tab in this window to its agent tab.
     /// AtomCode (and providers without local credentials) return `None`.
     pub(crate) fn from_provider(provider: crate::core::model::Provider) -> Option<Self> {
         use crate::core::model::Provider;
@@ -58,14 +75,26 @@ impl ActiveAgent {
             Provider::TeleAgent => Some(Self::TeleAgent),
             Provider::Workbuddy => Some(Self::WorkBuddy),
             Provider::Trae => Some(Self::Trae),
+            Provider::QwenWork => Some(Self::QwenWork),
             _ => None,
         }
     }
 }
 
+/// Link label shown next to the credential field that needs a browser login.
+const WEB_LINK_LABEL: &str = "打开网页登录";
+
+/// External page the user can click to log into the provider's web console.
+struct WebLink {
+    /// Unique element id for the link within one rendered form.
+    id: &'static str,
+    url: &'static str,
+}
+
 struct CredField {
     label: &'static str,
     input: Entity<InputState>,
+    web: Option<WebLink>,
 }
 
 /// Transient save feedback. Kept in the window itself because the main app's
@@ -116,6 +145,7 @@ impl CredentialsView {
             label: &'static str,
             placeholder: &'static str,
             saved: String,
+            web: Option<WebLink>,
             window: &mut Window,
             cx: &mut App,
         ) -> CredField {
@@ -126,7 +156,7 @@ impl CredentialsView {
                 }
                 state
             });
-            CredField { label, input }
+            CredField { label, input, web }
         }
 
         let active = initial.unwrap_or(ActiveAgent::TeleAgent);
@@ -146,6 +176,10 @@ impl CredentialsView {
                 "x-token",
                 "粘贴 x-token（可选 operationToken 前缀）",
                 saved_token,
+                Some(WebLink {
+                    id: "cred-open-teleagent",
+                    url: ActiveAgent::TeleAgent.web_url(),
+                }),
                 window,
                 cx,
             ),
@@ -153,6 +187,7 @@ impl CredentialsView {
                 "userid",
                 "数字 userid（留空则自动提取）",
                 saved_userid,
+                None,
                 window,
                 cx,
             ),
@@ -160,6 +195,10 @@ impl CredentialsView {
                 "Cookie",
                 "从浏览器复制整段 Cookie（session=...）",
                 saved_workbuddy,
+                Some(WebLink {
+                    id: "cred-open-workbuddy",
+                    url: ActiveAgent::WorkBuddy.web_url(),
+                }),
                 window,
                 cx,
             ),
@@ -167,6 +206,10 @@ impl CredentialsView {
                 "Cookie / Authorization",
                 "整段 Cookie、Cloud-IDE-JWT ... 或 X-Cloudide-Session=...",
                 saved_trae,
+                Some(WebLink {
+                    id: "cred-open-trae",
+                    url: ActiveAgent::Trae.web_url(),
+                }),
                 window,
                 cx,
             ),
@@ -242,14 +285,25 @@ impl Render for CredentialsView {
         let p = crate::ui::palette(cx);
 
         fn field_row(field: &CredField, foreground: gpui::Hsla) -> AnyElement {
-            v_flex()
-                .gap_1()
+            let header = h_flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
                 .child(
                     div()
                         .text_sm()
                         .text_color(foreground)
                         .child(field.label.to_string()),
                 )
+                .children(field.web.as_ref().map(|web| {
+                    Link::new(web.id)
+                        .href(web.url)
+                        .text_xs()
+                        .child(WEB_LINK_LABEL)
+                }));
+            v_flex()
+                .gap_1()
+                .child(header)
                 .child(Input::new(&field.input).w_full())
                 .into_any_element()
         }
@@ -288,7 +342,7 @@ impl Render for CredentialsView {
                                 }),
                         )
                         .into_any_element(),
-                    "TeleAgent：本机已登录时自动读取，token/userid 通常无需填写。",
+                    "TeleAgent：本机已登录时自动读取，token/userid 通常无需填写；也可点 x-token 旁的「打开网页登录」登录后获取。",
                 )
             }
             ActiveAgent::WorkBuddy => {
@@ -318,7 +372,7 @@ impl Render for CredentialsView {
                                 }),
                         )
                         .into_any_element(),
-                    "WorkBuddy：带 --remote-debugging-port=9222 启动时可自动读取；否则贴整段 Cookie。",
+                    "WorkBuddy：带 --remote-debugging-port=9222 启动时可自动读取；否则点 Cookie 旁的「打开网页登录」登录后，在开发者工具中复制整段 Cookie。",
                 )
             }
             ActiveAgent::Trae => {
@@ -348,9 +402,27 @@ impl Render for CredentialsView {
                                 }),
                         )
                         .into_any_element(),
-                    "Trae：贴整段 Cookie、Cloud-IDE-JWT ... 或 X-Cloudide-Session=... 均可，贴一次约管 60 天。",
+                    "Trae：点「打开网页登录」登录后，在开发者工具中复制整段 Cookie（或 Cloud-IDE-JWT / X-Cloudide-Session），贴一次约管 60 天。",
                 )
             }
+            ActiveAgent::QwenWork => (
+                v_flex()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(p.foreground)
+                            .child("QwenWork 登录凭据由客户端自动保存在本机，TokenMonitor 直接读取，无需填写 token 或 Cookie。"),
+                    )
+                    .child(
+                        Link::new("cred-open-qwenwork")
+                            .href(ActiveAgent::QwenWork.web_url())
+                            .text_xs()
+                            .child(WEB_LINK_LABEL),
+                    )
+                    .into_any_element(),
+                "QwenWork：若卡片提示凭据已过期，请在 QwenWork 客户端重新登录；下次刷新会自动读取新凭据。",
+            )
         };
 
         v_flex()
@@ -412,6 +484,22 @@ mod tests {
     use crate::core::model::Provider;
 
     #[test]
+    fn every_agent_links_to_its_own_web_console() {
+        assert!(ActiveAgent::TeleAgent
+            .web_url()
+            .starts_with("https://agent.teleai.com.cn/"));
+        assert!(ActiveAgent::WorkBuddy
+            .web_url()
+            .starts_with("https://www.workbuddy.cn/"));
+        assert!(ActiveAgent::Trae
+            .web_url()
+            .starts_with("https://www.trae.cn/dashboard"));
+        assert!(ActiveAgent::QwenWork
+            .web_url()
+            .starts_with("https://qwenwork.cn/"));
+    }
+
+    #[test]
     fn provider_maps_to_its_credentials_tab() {
         assert_eq!(
             ActiveAgent::from_provider(Provider::TeleAgent),
@@ -424,6 +512,10 @@ mod tests {
         assert_eq!(
             ActiveAgent::from_provider(Provider::Trae),
             Some(ActiveAgent::Trae)
+        );
+        assert_eq!(
+            ActiveAgent::from_provider(Provider::QwenWork),
+            Some(ActiveAgent::QwenWork)
         );
         assert_eq!(ActiveAgent::from_provider(Provider::AtomCode), None);
         assert_eq!(ActiveAgent::from_provider(Provider::Claude), None);

@@ -492,6 +492,9 @@ impl TuiApp {
             CollectorEvent::Watch(_) => {
                 let _ = self.collector.scan_async();
             }
+            // Activity-only writes (e.g. Trae's encrypted DB) carry no usage
+            // data; the TUI has no lamp, so there is nothing to do.
+            CollectorEvent::Activity(_) => {}
         }
         Ok(())
     }

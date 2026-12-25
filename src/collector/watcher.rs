@@ -60,6 +60,16 @@ impl From<Event> for WatchEvent {
     }
 }
 
+/// What a forwarded write should become on the collector channel.
+#[derive(Clone, Copy)]
+enum Signal {
+    /// A usage data-file write: lights the lamp **and** asks for a scan.
+    Watch,
+    /// An activity-only write (not usage data, e.g. Trae's encrypted DB):
+    /// lights the lamp, never requests a scan.
+    Activity,
+}
+
 /// Watches provider data directories and forwards events to `tx`.
 pub struct FileWatcher {
     _watcher: notify::RecommendedWatcher,
@@ -74,6 +84,23 @@ impl FileWatcher {
     /// directory the OS refuses to watch is skipped so one bad provider cannot
     /// take the whole watcher down.
     pub fn spawn(dirs: &[PathBuf], tx: Sender<CollectorEvent>) -> notify::Result<Self> {
+        Self::spawn_with(dirs, Signal::Watch, tx)
+    }
+
+    /// Watch activity-only directories (see [`ProviderSource::activity_dirs`]):
+    /// writes arrive as [`CollectorEvent::Activity`], which lights the lamp
+    /// without asking for a scan — these files are not usage data.
+    ///
+    /// [`ProviderSource::activity_dirs`]: crate::providers::source::ProviderSource::activity_dirs
+    pub fn spawn_activity(dirs: &[PathBuf], tx: Sender<CollectorEvent>) -> notify::Result<Self> {
+        Self::spawn_with(dirs, Signal::Activity, tx)
+    }
+
+    fn spawn_with(
+        dirs: &[PathBuf],
+        signal: Signal,
+        tx: Sender<CollectorEvent>,
+    ) -> notify::Result<Self> {
         let mut last_emit: Option<Instant> = None;
         let mut watcher = recommended_watcher(move |res: Result<Event, notify::Error>| {
             let Ok(event) = res else { return };
@@ -84,10 +111,12 @@ impl FileWatcher {
             if !should_forward(last_emit, now) {
                 return;
             }
-            if tx
-                .try_send(CollectorEvent::Watch(WatchEvent::from(event)))
-                .is_ok()
-            {
+            let event = WatchEvent::from(event);
+            let forwarded = match signal {
+                Signal::Watch => CollectorEvent::Watch(event),
+                Signal::Activity => CollectorEvent::Activity(event),
+            };
+            if tx.try_send(forwarded).is_ok() {
                 last_emit = Some(now);
             }
         })?;
@@ -180,5 +209,35 @@ mod tests {
             "unexpected watched path: {:?}",
             ev.path
         );
+    }
+
+    /// Activity-only roots (Trae's encrypted DB) must surface as `Activity`,
+    /// never as `Watch` — they prove an agent is running but are not usage
+    /// data, so they must not request a scan.
+    #[test]
+    fn activity_watcher_forwards_an_activity_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, rx) = async_channel::unbounded();
+        let _watcher =
+            FileWatcher::spawn_activity(&[dir.path().to_path_buf()], tx).expect("spawn watcher");
+        std::thread::sleep(Duration::from_millis(250));
+        std::fs::write(dir.path().join("database.db-wal"), b"wal").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut got = false;
+        while Instant::now() < deadline {
+            match rx.try_recv() {
+                Ok(CollectorEvent::Activity(ev)) => {
+                    assert!(ev.path.ends_with("database.db-wal"));
+                    got = true;
+                    break;
+                }
+                Ok(CollectorEvent::Watch(ev)) => {
+                    panic!("activity write forwarded as Watch: {:?}", ev.path)
+                }
+                Ok(_) => {}
+                Err(_) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        assert!(got, "the activity write was not forwarded as Activity");
     }
 }

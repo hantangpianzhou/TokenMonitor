@@ -991,9 +991,9 @@ impl FloatingView {
         self.refreshing = refreshing;
     }
 
-    /// Record a provider data-file write (a `CollectorEvent::Watch`) as evidence
-    /// that an agent is running. The app notifies the ball right after this
-    /// call, so the lamp repaints red on the same event.
+    /// Record an observed agent write (a `CollectorEvent::Watch` or
+    /// `Activity`) as evidence that an agent is running. The app notifies the
+    /// ball right after this call, so the lamp repaints red on the same event.
     pub fn note_agent_activity(&mut self, at: Instant) {
         self.last_agent_activity = Some(at);
     }

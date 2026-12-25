@@ -26,7 +26,7 @@ pub struct Price {
 
 /// Bump to force a one-time re-cost of existing rows when the embedded pricing
 /// data changes (see `Collector::open` backfill guard).
-pub const PRICING_VERSION: &str = "1";
+pub const PRICING_VERSION: &str = "2";
 pub const PRICING_VERSION_KEY: &str = "pricing.version";
 
 /// Codex high-context surcharge threshold, in raw input tokens. Codex's raw

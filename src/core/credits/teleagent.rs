@@ -25,8 +25,11 @@ use crate::core::model::{CreditLot, CreditSource, Provider};
 /// Account-side credit detail endpoint on TeleAgent's backend.
 pub const POINTS_DETAIL_URL: &str =
     "https://agent.teleai.com.cn/meter/super-agent/user/portal/points/detail";
-/// Web dashboard that originates the request; sent as `Referer`.
+/// Web dashboard that originates the request; sent as `Referer`. Also the
+/// page the user opens to log in and inspect their credits.
 pub const REFERER: &str = "https://agent.teleai.com.cn/meter/teleagent/user/portal/star-bill";
+/// Login/portal URL offered in the credential form.
+pub const WEB_URL: &str = REFERER;
 
 /// Beijing time (UTC+8), which TeleAgent's `effectiveEnd` strings use.
 const CN_OFFSET_SECONDS: i32 = 8 * 3600;

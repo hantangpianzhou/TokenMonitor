@@ -15,6 +15,10 @@ use gpui::Context;
 use http_client::{AsyncBody, HttpClient, Method, Request, Response};
 
 use crate::core::credits::atomcode::{parse_status_v2, read_auth_toml, REFRESH_URL, STATUS_URL};
+use crate::core::credits::qwenwork::{
+    account_context_url, parse_account_context, parse_wallets, read_local_auth, wallets_url,
+    QwenWorkAuth, USER_AGENT as QWENWORK_USER_AGENT,
+};
 use crate::core::credits::teleagent::{parse_points_detail, POINTS_DETAIL_URL, REFERER};
 use crate::core::credits::trae::{
     classify_credential, entitlement_request_body, parse_cloud_ide_token, parse_entitlements,
@@ -491,6 +495,46 @@ async fn refresh_atomcode_token(
         .ok_or_else(|| anyhow::anyhow!("refresh response missing access_token"))
 }
 
+/// GET a QwenWork gateway endpoint with the bearer token from its own profile.
+async fn get_qwenwork(
+    client: &Arc<dyn HttpClient>,
+    url: String,
+    token: &str,
+) -> anyhow::Result<String> {
+    let request = Request::builder()
+        .uri(url)
+        .method(Method::GET)
+        .header("accept", "application/json")
+        .header("authorization", format!("Bearer {token}"))
+        .header("User-Agent", QWENWORK_USER_AGENT)
+        .body(AsyncBody::from(()))
+        .context("build QwenWork credit request")?;
+    let response = client.send(request).await?;
+    response_text(response).await
+}
+
+/// Fetch QwenWork credit lots. The wallets ledger gives one lot per expiry
+/// (`active_wallets.wallets[]`); `account-context` is the fallback when the
+/// ledger returns nothing or is unavailable. Auth failures (401/403) are
+/// returned as-is so the caller can raise a credential-expired alert.
+async fn fetch_qwenwork(
+    client: &Arc<dyn HttpClient>,
+    auth: &QwenWorkAuth,
+) -> anyhow::Result<Vec<CreditLot>> {
+    let captured_at = Utc::now();
+    match get_qwenwork(client, wallets_url(auth), &auth.token).await {
+        Ok(body) => match parse_wallets(&body, captured_at) {
+            Ok(lots) if !lots.is_empty() => return Ok(lots),
+            Ok(_) => {}
+            Err(err) => eprintln!("TokenMonitor: QwenWork wallets parse failed: {err:#}"),
+        },
+        Err(err) if is_credential_error(&err) => return Err(err),
+        Err(err) => eprintln!("TokenMonitor: QwenWork wallets request failed: {err:#}"),
+    }
+    let body = get_qwenwork(client, account_context_url(auth), &auth.token).await?;
+    parse_account_context(&body, captured_at)
+}
+
 impl TokenMonitorApp {
     /// Start the hourly credit refresh for the app's lifetime. The startup
     /// fetch already covers the first snapshot, so the first timer tick is one
@@ -524,30 +568,53 @@ impl TokenMonitorApp {
         // machine; reading it means the token is always current and the user
         // never pastes it. Anything saved in settings is the fallback.
         let now = Utc::now();
-        let (token, user_id, stale_note) = match crate::collector::teleagent_local::discover() {
-            Ok(cred) if cred.is_live(now) => (cred.token, cred.user_id, None),
+        let mut stale_alerts: Vec<CreditAlert> = Vec::new();
+        let (token, user_id) = match crate::collector::teleagent_local::discover() {
+            Ok(cred) if cred.is_live(now) => (cred.token, cred.user_id),
             Ok(cred) => {
                 let has_manual =
                     !manual_token.trim().is_empty() && !manual_user_id.trim().is_empty();
-                let note = (!has_manual).then(|| {
-                    format!(
-                        "本机 TeleAgent 登录已于 {} 过期，请重新登录或手填 token",
-                        cred.expires_at
-                            .map(|e| e.format("%m-%d %H:%M").to_string())
-                            .unwrap_or_else(|| "未知时间".to_string())
-                    )
-                });
-                (manual_token, manual_user_id, note)
+                if !has_manual {
+                    stale_alerts.push(CreditAlert {
+                        provider: Provider::TeleAgent,
+                        message: format!(
+                            "本机 TeleAgent 登录已于 {} 过期，请重新登录或手填 token",
+                            cred.expires_at
+                                .map(|e| e.format("%m-%d %H:%M").to_string())
+                                .unwrap_or_else(|| "未知时间".to_string())
+                        ),
+                    });
+                }
+                (manual_token, manual_user_id)
             }
             // No profile / unreadable profile: stay silent, the user may
             // not have TeleAgent installed at all.
-            Err(_) => (manual_token, manual_user_id, None),
+            Err(_) => (manual_token, manual_user_id),
         };
         let manual_workbuddy = self.collector.workbuddy_cookie();
         let trae_cookie = self.collector.trae_cookie();
         // AtomCode credentials are auto-discovered from ~/.atomcode/auth.toml
         // — no manual entry needed (like TeleAgent's Electron profile).
         let has_atomcode = crate::core::credits::atomcode::read_auth_toml().is_ok();
+        // QwenWork's Electron profile holds a live OAuth token that we read
+        // through the same DPAPI + AES-256-GCM scheme as TeleAgent; no manual
+        // credential entry is needed.
+        let qwenwork_auth = match read_local_auth() {
+            Ok(auth) if auth.is_live(now) => Some(auth),
+            Ok(auth) => {
+                stale_alerts.push(CreditAlert {
+                    provider: Provider::QwenWork,
+                    message: format!(
+                        "本机 QwenWork 登录已于 {} 过期，请在 QwenWork 中重新登录",
+                        auth.expires_at
+                            .map(|e| e.format("%m-%d %H:%M").to_string())
+                            .unwrap_or_else(|| "未知时间".to_string())
+                    ),
+                });
+                None
+            }
+            Err(_) => None,
+        };
         // Prefer WorkBuddy's own devtools endpoint when the client is running
         // with `--remote-debugging-port`: it hands over a live cookie with no
         // decryption and without quitting the client (whose cookie DB is
@@ -558,19 +625,14 @@ impl TokenMonitorApp {
         let has_workbuddy = cdp_available || !manual_workbuddy.trim().is_empty();
         let has_trae = !trae_cookie.trim().is_empty();
 
-        if !has_teleagent && !has_workbuddy && !has_trae && !has_atomcode {
-            match stale_note {
-                Some(note) => {
-                    self.state.credit_state = CreditFetchState::Failed(note.clone());
-                    self.state.credit_alerts = vec![CreditAlert {
-                        provider: Provider::TeleAgent,
-                        message: note,
-                    }];
-                }
-                None => {
-                    self.state.credit_state = CreditFetchState::Idle;
-                    self.state.credit_alerts.clear();
-                }
+        if !has_teleagent && !has_workbuddy && !has_trae && !has_atomcode && qwenwork_auth.is_none()
+        {
+            if let Some(alert) = stale_alerts.into_iter().next() {
+                self.state.credit_state = CreditFetchState::Failed(alert.message.clone());
+                self.state.credit_alerts = vec![alert];
+            } else {
+                self.state.credit_state = CreditFetchState::Idle;
+                self.state.credit_alerts.clear();
             }
             cx.notify();
             return;
@@ -586,12 +648,9 @@ impl TokenMonitorApp {
             let mut fetched: Vec<(Provider, Vec<CreditLot>)> = Vec::new();
             let mut warnings: Vec<String> = Vec::new();
             let mut alerts: Vec<CreditAlert> = Vec::new();
-            if let Some(note) = stale_note {
-                alerts.push(CreditAlert {
-                    provider: Provider::TeleAgent,
-                    message: note.clone(),
-                });
-                warnings.push(note);
+            for alert in stale_alerts {
+                warnings.push(alert.message.clone());
+                alerts.push(alert);
             }
 
             if has_teleagent {
@@ -643,6 +702,14 @@ impl TokenMonitorApp {
                     Ok(lots) => fetched.push((Provider::AtomCode, lots)),
                     Err(err) => {
                         push_fetch_failure(Provider::AtomCode, &err, &mut warnings, &mut alerts)
+                    }
+                }
+            }
+            if let Some(auth) = qwenwork_auth {
+                match fetch_qwenwork(&client, &auth).await {
+                    Ok(lots) => fetched.push((Provider::QwenWork, lots)),
+                    Err(err) => {
+                        push_fetch_failure(Provider::QwenWork, &err, &mut warnings, &mut alerts)
                     }
                 }
             }
@@ -744,6 +811,7 @@ impl TokenMonitorApp {
             lots.extend(repo.list_provider(Provider::Workbuddy)?);
             lots.extend(repo.list_provider(Provider::Trae)?);
             lots.extend(repo.list_provider(Provider::AtomCode)?);
+            lots.extend(repo.list_provider(Provider::QwenWork)?);
             Ok(lots)
         })();
         match loaded {
@@ -755,6 +823,7 @@ impl TokenMonitorApp {
                             | Provider::Workbuddy
                             | Provider::Trae
                             | Provider::AtomCode
+                            | Provider::QwenWork
                     )
                 });
                 self.state.credits.extend(lots);

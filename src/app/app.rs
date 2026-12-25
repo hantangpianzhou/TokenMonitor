@@ -56,8 +56,12 @@ pub struct TokenMonitorApp {
     /// Keeps the periodic auto-rescan thread alive for the app's lifetime.
     _scheduler: std::thread::JoinHandle<()>,
     /// Keeps the provider-directory watcher alive; dropping it stops
-    /// `CollectorEvent::Watch`, which is the lamp's only activity signal.
+    /// `CollectorEvent::Watch` (usage writes: lamp + scan).
     _watcher: Option<crate::collector::watcher::FileWatcher>,
+    /// Keeps the activity-only watcher alive (Trae's encrypted DB etc.).
+    /// Dropping it stops `CollectorEvent::Activity`, the lamp's signal for
+    /// providers whose live writes are not usage data.
+    _activity_watcher: Option<crate::collector::watcher::FileWatcher>,
     _view_tx: Sender<ViewSnapshot>,
     view_rx: Receiver<ViewSnapshot>,
     view_seq: u64,
@@ -117,7 +121,7 @@ pub struct TokenMonitorApp {
     /// Wakes the scheduler thread when the interval changes so the new value
     /// takes effect immediately instead of after the old cycle elapses.
     scheduler_wake: std::sync::mpsc::Sender<()>,
-    /// Last provider data-file write observed through `CollectorEvent::Watch`.
+    /// Last observed agent write (`CollectorEvent::Watch` or `Activity`).
     /// This is the app-side truth for the floating ball's activity lamp; the
     /// ball only receives the instant and judges busy/idle itself in `render`
     /// against a 60 s deadline, so an agent that stops writing falls back to
@@ -150,6 +154,15 @@ impl TokenMonitorApp {
             Ok(w) => Some(w),
             Err(e) => {
                 eprintln!("[TokenMonitor] file watcher start failed: {e}");
+                None
+            }
+        };
+        // Activity-only roots (e.g. Trae's encrypted DB) light the lamp
+        // without requesting a scan.
+        let activity_watcher = match collector.start_activity_watcher() {
+            Ok(w) => Some(w),
+            Err(e) => {
+                eprintln!("[TokenMonitor] activity watcher start failed: {e}");
                 None
             }
         };
@@ -278,6 +291,7 @@ impl TokenMonitorApp {
             weak_self: cx.weak_entity(),
             _scheduler: scheduler,
             _watcher: watcher,
+            _activity_watcher: activity_watcher,
             _view_tx: view_tx,
             view_rx,
             view_seq: 0,
@@ -806,25 +820,18 @@ impl TokenMonitorApp {
                 self.state.scan_status = ScanStatus::Failed { error };
             }
             CollectorEvent::Watch(_) => {
-                // A provider data-file write is our only signal that an agent
-                // is running (TokenMonitor observes usage files, it does not
-                // hook agent processes). Stamp it and hand it to the ball —
-                // the ball's render judges red vs green against a 60 s deadline.
-                let now = Instant::now();
-                self.last_agent_activity = Some(now);
-                self.note_floating_agent_activity(now, cx);
-                // 小屏状态灯：把同一时刻的墙钟时间戳落库，供另一个进程的屏幕
-                // 程序读库判忙闲；再写触发文件让它立刻推一帧，不等下次 15s 轮询。
-                // 挂在开关上：notify() 发现进程没跑会顺手拉起它，关着开关不该唤醒。
-                if self.screen_push_enabled {
-                    if let Err(e) = self.collector.note_agent_activity() {
-                        eprintln!("[TokenMonitor] save agent activity: {e}");
-                    }
-                    if let Err(e) = self.screen_push.notify() {
-                        eprintln!("[TokenMonitor] screen push notify (activity): {e}");
-                    }
-                }
+                // A provider data-file write is our signal that an agent is
+                // running (TokenMonitor observes usage files, it does not
+                // hook agent processes). Stamp it, then request a scan so the
+                // new usage lands.
+                self.note_agent_running(cx);
                 let _ = self.collector.scan_async();
+            }
+            CollectorEvent::Activity(_) => {
+                // An activity-only write (e.g. Trae's encrypted DB) proves an
+                // agent is running but is not usage data a scan could parse —
+                // light the lamp without requesting a scan.
+                self.note_agent_running(cx);
             }
         }
         #[cfg(target_os = "windows")]
@@ -864,6 +871,31 @@ impl TokenMonitorApp {
                     view.set_refreshing(refreshing);
                     cx.notify();
                 });
+            }
+        }
+    }
+
+    /// Stamp an observed agent write and fan it out to every busy/idle
+    /// consumer: the app-side instant (seeds the ball if it opens later), the
+    /// floating ball's lamp, and the cross-process screen stamp.
+    ///
+    /// Fed by both [`CollectorEvent::Watch`] (usage data write) and
+    /// [`CollectorEvent::Activity`] (activity-only write). The ball's render
+    /// judges red vs green against a 60 s deadline; the screen process reads
+    /// the persisted stamp with the same deadline.
+    fn note_agent_running(&mut self, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        self.last_agent_activity = Some(now);
+        self.note_floating_agent_activity(now, cx);
+        // 小屏状态灯：把同一时刻的墙钟时间戳落库，供另一个进程的屏幕
+        // 程序读库判忙闲；再写触发文件让它立刻推一帧，不等下次 15s 轮询。
+        // 挂在开关上：notify() 发现进程没跑会顺手拉起它，关着开关不该唤醒。
+        if self.screen_push_enabled {
+            if let Err(e) = self.collector.note_agent_activity() {
+                eprintln!("[TokenMonitor] save agent activity: {e}");
+            }
+            if let Err(e) = self.screen_push.notify() {
+                eprintln!("[TokenMonitor] screen push notify (activity): {e}");
             }
         }
     }

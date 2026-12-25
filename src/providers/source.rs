@@ -320,4 +320,18 @@ pub trait ProviderSource: Send + Sync {
 
     /// Cheap fingerprint of the source state; the scheduler skips rescan when unchanged.
     fn scan_fingerprint(&self) -> Result<String, ProviderError>;
+
+    /// Extra directories whose file writes prove this provider's agent is
+    /// running, **without** being usage data that [`scan`](Self::scan) reads.
+    ///
+    /// The activity lamp normally watches [`data_dirs`](Self::data_dirs) — for
+    /// most providers the agent writes the very files `scan` parses. A
+    /// provider that exposes usage through a side channel instead (Trae reads
+    /// an encrypted DB via an external collector; its `data_dirs()` is a
+    /// tokscale cache only an external sync refreshes) overrides this so its
+    /// live writes still light the lamp. Writes here are activity-only: they
+    /// never request a scan.
+    fn activity_dirs(&self) -> Vec<PathBuf> {
+        Vec::new()
+    }
 }

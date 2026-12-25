@@ -26,6 +26,8 @@ use serde_json::Value;
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 
+use crate::platform::dpapi_unprotect;
+
 /// A credential recovered from TeleAgent's own profile.
 #[derive(Debug, Clone)]
 pub struct LocalCredential {
@@ -191,132 +193,6 @@ fn epoch_to_utc(n: i64) -> Option<DateTime<Utc>> {
     Utc.timestamp_opt(secs, 0).single()
 }
 
-/// Thin wrapper over the Windows DPAPI: both directions share one `DataBlob`
-/// layout and one set of FFI declarations.
-#[cfg(windows)]
-mod dpapi {
-    use std::ffi::c_void;
-
-    #[repr(C)]
-    struct DataBlob {
-        cb_data: u32,
-        pb_data: *mut u8,
-    }
-
-    #[link(name = "crypt32")]
-    unsafe extern "system" {
-        fn CryptProtectData(
-            data_in: *const DataBlob,
-            descr: *const u16,
-            entropy: *const DataBlob,
-            reserved: *mut c_void,
-            prompt: *mut c_void,
-            flags: u32,
-            data_out: *mut DataBlob,
-        ) -> i32;
-        fn CryptUnprotectData(
-            data_in: *const DataBlob,
-            descr: *mut *mut u16,
-            entropy: *const DataBlob,
-            reserved: *mut c_void,
-            prompt: *mut c_void,
-            flags: u32,
-            data_out: *mut DataBlob,
-        ) -> i32;
-    }
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn LocalFree(mem: *mut c_void) -> *mut c_void;
-    }
-
-    /// Copy the API's LocalAlloc'd output blob, free it, and return the bytes.
-    fn take_output(output: DataBlob) -> Option<Vec<u8>> {
-        if output.pb_data.is_null() {
-            return None;
-        }
-        // SAFETY: on success the API hands back a LocalAlloc'd buffer of
-        // `cb_data` bytes, which we copy before freeing it.
-        let bytes = unsafe { std::slice::from_raw_parts(output.pb_data, output.cb_data as usize) };
-        let result = bytes.to_vec();
-        unsafe { LocalFree(output.pb_data as *mut c_void) };
-        Some(result)
-    }
-
-    /// DPAPI-encrypt `plaintext` for the current Windows user.
-    pub(super) fn protect(plaintext: &[u8]) -> Option<Vec<u8>> {
-        if plaintext.is_empty() {
-            return None;
-        }
-        let input = DataBlob {
-            cb_data: plaintext.len() as u32,
-            pb_data: plaintext.as_ptr() as *mut u8,
-        };
-        let mut output = DataBlob {
-            cb_data: 0,
-            pb_data: std::ptr::null_mut(),
-        };
-        // SAFETY: `input` points at a live buffer; the API fills `output` with
-        // a LocalAlloc'd buffer we copy then free.
-        let ok = unsafe {
-            CryptProtectData(
-                &input,
-                std::ptr::null(),
-                std::ptr::null(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                0,
-                &mut output,
-            )
-        };
-        if ok == 0 {
-            return None;
-        }
-        take_output(output)
-    }
-
-    /// DPAPI-decrypt a blob produced by [`protect`] as the same user.
-    pub(super) fn unprotect(blob: &[u8]) -> Option<Vec<u8>> {
-        if blob.is_empty() {
-            return None;
-        }
-        let input = DataBlob {
-            cb_data: blob.len() as u32,
-            pb_data: blob.as_ptr() as *mut u8,
-        };
-        let mut output = DataBlob {
-            cb_data: 0,
-            pb_data: std::ptr::null_mut(),
-        };
-        // SAFETY: see `protect`.
-        let ok = unsafe {
-            CryptUnprotectData(
-                &input,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                0,
-                &mut output,
-            )
-        };
-        if ok == 0 {
-            return None;
-        }
-        take_output(output)
-    }
-}
-
-#[cfg(windows)]
-fn dpapi_unprotect(blob: &[u8]) -> Option<Vec<u8>> {
-    dpapi::unprotect(blob)
-}
-
-/// DPAPI only exists on Windows; elsewhere the feature simply reports "absent".
-#[cfg(not(windows))]
-fn dpapi_unprotect(_blob: &[u8]) -> Option<Vec<u8>> {
-    None
-}
-
 /// Storage marker distinguishing a DPAPI-wrapped token (`TM1` || blob) from a
 /// legacy plaintext value.
 const TOKEN_MARKER: &[u8] = b"TM1";
@@ -326,10 +202,7 @@ const TOKEN_MARKER: &[u8] = b"TM1";
 /// plaintext storage so the credential still works.
 #[cfg(windows)]
 pub(crate) fn dpapi_protect(plaintext: &[u8]) -> Option<Vec<u8>> {
-    if plaintext.is_empty() {
-        return None;
-    }
-    let blob = dpapi::protect(plaintext)?;
+    let blob = crate::platform::dpapi_protect(plaintext)?;
     let mut result = Vec::with_capacity(blob.len() + TOKEN_MARKER.len());
     result.extend_from_slice(TOKEN_MARKER);
     result.extend_from_slice(&blob);

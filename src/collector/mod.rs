@@ -78,16 +78,35 @@ const TRAE_COOKIE_KEY: &str = "credits.trae.cookie";
 const CODEBUDDY_FINGERPRINT_VERSION_KEY: &str = "codebuddy.fingerprint.version";
 const CODEBUDDY_FINGERPRINT_VERSION: &str = "2";
 
+/// Settings key + current value for the QwenWork data-source scheme. Bumping
+/// the value triggers a one-time rebuild of QwenWork rows: the old adapter
+/// estimated tokens from `agents.db` visible text (0 input/cache, heavily
+/// undercounted, and turns locked at 0 while streaming); the new adapter reads
+/// real per-call usage from the harness `qwenwork.db`.
+const QWENWORK_SOURCE_VERSION_KEY: &str = "qwenwork.source.version";
+const QWENWORK_SOURCE_VERSION: &str = "2";
+
 /// Default periodic rescan interval (5 minutes).
 pub const DEFAULT_SCAN_INTERVAL_SECS: u64 = 300;
 
 /// Events the collector emits to the app.
 #[derive(Debug, Clone)]
 pub enum CollectorEvent {
-    ScanStarted { provider: Provider },
-    ScanCompleted { summary: ScanSummary },
-    ScanFailed { provider: Provider, error: String },
+    ScanStarted {
+        provider: Provider,
+    },
+    ScanCompleted {
+        summary: ScanSummary,
+    },
+    ScanFailed {
+        provider: Provider,
+        error: String,
+    },
+    /// A usage data-file write: lights the lamp and requests a scan.
     Watch(watcher::WatchEvent),
+    /// An activity-only write (e.g. Trae's encrypted DB): lights the lamp but
+    /// never requests a scan — these files are not usage data.
+    Activity(watcher::WatchEvent),
 }
 
 /// Owns the SQLite connection and the provider sources; coordinates scans.
@@ -168,6 +187,24 @@ impl Collector {
                 )?;
                 eprintln!(
                     "TokenMonitor: rebuilt {deleted} CodeBuddy rows (fingerprint v{CODEBUDDY_FINGERPRINT_VERSION})"
+                );
+            }
+        }
+        // QwenWork source migration: drop rows produced by the old text-estimate
+        // adapter (agents.db) so the next scan rebuilds them from the harness
+        // store's real token counts. Clear the source fingerprint too, or the
+        // unchanged-store fast path would skip the rescan.
+        {
+            let settings = SettingsRepo::new(&conn);
+            if settings.get(QWENWORK_SOURCE_VERSION_KEY)?
+                != Some(QWENWORK_SOURCE_VERSION.to_string())
+            {
+                let deleted = UsageRepo::new(&conn).delete_by_provider(Provider::QwenWork)?;
+                settings.remove(&format!("scan.fingerprint.{}", Provider::QwenWork.id()))?;
+                settings.remove(&format!("scan.files.{}", Provider::QwenWork.id()))?;
+                settings.set(QWENWORK_SOURCE_VERSION_KEY, QWENWORK_SOURCE_VERSION)?;
+                eprintln!(
+                    "TokenMonitor: rebuilt {deleted} QwenWork rows (source v{QWENWORK_SOURCE_VERSION})"
                 );
             }
         }
@@ -291,6 +328,34 @@ impl Collector {
     pub fn start_watcher(&self) -> Result<watcher::FileWatcher> {
         Ok(watcher::FileWatcher::spawn(
             &self.watch_roots(),
+            self.tx.clone(),
+        )?)
+    }
+
+    /// Activity-only roots reported by every provider (see
+    /// [`ProviderSource::activity_dirs`]): writes there prove an agent is
+    /// running without being usage data. Roots already covered by
+    /// [`watch_roots`](Self::watch_roots) are dropped so a write is never
+    /// reported twice.
+    pub fn activity_watch_roots(&self) -> Vec<PathBuf> {
+        let usage = self.watch_roots();
+        let mut roots: Vec<PathBuf> = Vec::new();
+        for source in self.sources().iter() {
+            for path in source.activity_dirs() {
+                if !usage.contains(&path) && !roots.contains(&path) {
+                    roots.push(path);
+                }
+            }
+        }
+        roots
+    }
+
+    /// Start watching the activity-only roots. Writes arrive as
+    /// [`CollectorEvent::Activity`] — the lamp turns red but no scan runs.
+    /// The caller must keep the returned guard alive.
+    pub fn start_activity_watcher(&self) -> Result<watcher::FileWatcher> {
+        Ok(watcher::FileWatcher::spawn_activity(
+            &self.activity_watch_roots(),
             self.tx.clone(),
         )?)
     }

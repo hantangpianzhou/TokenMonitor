@@ -11,11 +11,19 @@
       "out": 0.28,
       "cache_read": 0.0028,
       "cache_write": 0.0
+    },
+    "minimax/minimax-m4": {
+      "in": 0.3,
+      "out": 1.2,
+      "cache_read": 0.06,
+      "cache_write": 0.0
     }
   },
   "aliases": {
     "qwen3.7-plus": "qwen/qwen3.7-plus",
     "qwen-latest-series-invite-beta-v23": "qwen/qwen3.7-plus",
-    "gemini-3-pro-preview": "google/gemini-3.1-pro-preview"
+    "gemini-3-pro-preview": "google/gemini-3.1-pro-preview",
+    "flash": "qwen/qwen3.7-plus",
+    "minimax-m4": "minimax/minimax-m4"
   }
 }
